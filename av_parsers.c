@@ -1689,7 +1689,12 @@ static void operating_parameters_info(GF_BitStream *bs, const u8 idx, const u8 b
 	gf_bs_read_int_log(bs, 1, "low_delay_mode_flag");
 }
 
-static void av1_parse_sequence_header_obu(GF_BitStream *bs, AV1State *state)
+u64 av1_bit_position(GF_BitStream *bs)
+{
+	return gf_bs_get_position(bs) * 8 - (8 - gf_bs_get_bit_position(bs));
+}
+
+void av1_parse_sequence_header_obu(GF_BitStream *bs, AV1State *state)
 {
 	u8 buffer_delay_length_minus_1 = 0;
 	state->frame_state.seen_seq_header = GF_TRUE;
@@ -1765,6 +1770,7 @@ static void av1_parse_sequence_header_obu(GF_BitStream *bs, AV1State *state)
 
 	state->frame_width_bits_minus_1 = gf_bs_read_int_log(bs, 4, "frame_width_bits_minus1");
 	state->frame_height_bits_minus_1 = gf_bs_read_int_log(bs, 4, "frame_height_bits_minus1");
+	if (state->parse_offsets) state->parse_offsets->sequence_size = av1_bit_position(bs);
 	state->width = gf_bs_read_int_log(bs, state->frame_width_bits_minus_1 + 1, "width_minus1") + 1;
 	state->height = gf_bs_read_int_log(bs, state->frame_height_bits_minus_1 + 1, "height_minus1") + 1;
 	state->sequence_width = state->width;
@@ -2386,7 +2392,7 @@ void gf_av1_format_mdcv_to_mpeg(u8 mdcv_in[24], u8 mdcv_out[24])
 {
 	u32 i;
 	u64 val[8] = {0};
-	u8 shuffle[8] = {4,5,0,1,2,3,6,7}; //RGB->GBR
+	u8 shuffle[8] = {2,3,4,5,0,1,6,7}; //RGB->GBR
 	GF_BitStream *bs_r = gf_bs_new(mdcv_in, 24, GF_BITSTREAM_READ);
 	GF_BitStream *bs_w = gf_bs_new(mdcv_out, 24, GF_BITSTREAM_WRITE);
 
@@ -2827,10 +2833,13 @@ GF_Err aom_av1_parse_temporal_unit_from_annexb(GF_BitStream *bs, AV1State *state
 	gf_bs_mark_overflow(bs, GF_TRUE);
 	tusize = sz = gf_av1_leb128_read(bs, NULL);
 	tupos = gf_bs_get_position(bs);
+	if (gf_bs_is_overflow(bs)) return GF_BUFFER_TOO_SMALL;
 	if (!sz) {
 		GF_LOG(GF_LOG_INFO, GF_LOG_CODING, ("[AV1] temporal unit size is 0, likely not annex B\n"));
 		return GF_NON_COMPLIANT_BITSTREAM;
 	}
+	//for incomplete TUs, don't update ref frames nor accumulate OBUs until the entire TU is available
+	if (sz > gf_bs_available(bs)) return GF_BUFFER_TOO_SMALL;
 
 	GF_LOG(GF_LOG_DEBUG, GF_LOG_CODING, ("[AV1] Annex B temporal unit detected (size "LLU") ***** \n", sz));
 	while (sz > 0) {
@@ -2931,7 +2940,7 @@ GF_Err aom_av1_parse_temporal_unit_from_ivf(GF_BitStream *bs, AV1State *state)
 #define MAX_TILE_WIDTH 4096
 #define MAX_TILE_AREA (4096 * 2304)
 
-static u32 aom_av1_tile_log2(u32 blkSize, u32 target)
+u32 aom_av1_tile_log2(u32 blkSize, u32 target)
 {
 	u32 k;
 	for (k = 0; (blkSize << k) < target; k++) {
@@ -2966,6 +2975,7 @@ static void av1_parse_tile_info(GF_BitStream *bs, AV1State *state)
 	u32 maxLog2tileCols = aom_av1_tile_log2(1, MIN(sbCols, AV1_MAX_TILE_COLS));
 	u32 maxLog2tileRows = aom_av1_tile_log2(1, MIN(sbRows, AV1_MAX_TILE_ROWS));
 	u32 minLog2Tiles = MAX(minLog2tileCols, aom_av1_tile_log2(maxTileAreaSb, sbRows * sbCols));
+	if (state->parse_offsets) state->parse_offsets->tile_info = av1_bit_position(bs);
 	Bool uniform_tile_spacing_flag = gf_bs_read_int_log(bs, 1, "uniform_tile_spacing_flag");
 	if (uniform_tile_spacing_flag) {
 		u32 startSb, tileWidthSb, tileHeightSb, minLog2tileRows;
@@ -2981,6 +2991,7 @@ static void av1_parse_tile_info(GF_BitStream *bs, AV1State *state)
 		tileWidthSb = (sbCols + (1 << state->tileColsLog2) - 1) >> state->tileColsLog2;
 		i = 0;
 		for (startSb = 0; startSb < sbCols; startSb += tileWidthSb) {
+			if (state->parse_offsets && i < AV1_MAX_TILE_COLS) state->parse_offsets->col_start[i] = startSb;
 			i += 1;
 		}
 		state->tileCols = i;
@@ -2997,6 +3008,7 @@ static void av1_parse_tile_info(GF_BitStream *bs, AV1State *state)
 		tileHeightSb = (sbRows + (1 << state->tileRowsLog2) - 1) >> state->tileRowsLog2;
 		i = 0;
 		for (startSb = 0; startSb < sbRows; startSb += tileHeightSb) {
+			if (state->parse_offsets && i < AV1_MAX_TILE_ROWS) state->parse_offsets->row_start[i] = startSb;
 			i += 1;
 		}
 		state->tileRows = i;
@@ -3009,6 +3021,7 @@ static void av1_parse_tile_info(GF_BitStream *bs, AV1State *state)
 			u32 maxWidth = MIN((int)(sbCols - startSb), maxTileWidthSb);
 			u32 width_in_sbs_minus_1 = av1_read_ns(bs, maxWidth, "width_in_sbs_minus_1");
 			u32 sizeSb = width_in_sbs_minus_1 + 1;
+			if (state->parse_offsets && i < AV1_MAX_TILE_COLS) state->parse_offsets->col_start[i] = startSb;
 			widestTileSb = MAX(sizeSb, widestTileSb);
 			startSb += sizeSb;
 		}
@@ -3030,6 +3043,7 @@ static void av1_parse_tile_info(GF_BitStream *bs, AV1State *state)
 			u32 maxHeight = MIN((int)(sbRows - startSb), maxTileHeightSb);
 			u32 height_in_sbs_minus_1 = av1_read_ns(bs, maxHeight, "height_in_sbs_minus_1");
 			u32 sizeSb = height_in_sbs_minus_1 + 1;
+			if (state->parse_offsets && i < AV1_MAX_TILE_ROWS) state->parse_offsets->row_start[i] = startSb;
 			startSb += sizeSb;
 		}
 
@@ -3039,6 +3053,11 @@ static void av1_parse_tile_info(GF_BitStream *bs, AV1State *state)
 	if (state->tileColsLog2 > 0 || state->tileRowsLog2 > 0) {
 		gf_bs_read_int_log(bs, state->tileRowsLog2 + state->tileColsLog2, "context_update_tile_id");
 		state->tile_size_bytes = gf_bs_read_int_log(bs, 2, "tile_size_bytes_minus1") + 1;
+	}
+	if (state->parse_offsets) {
+		state->parse_offsets->tile_info_end = av1_bit_position(bs);
+		if (state->tileCols <= AV1_MAX_TILE_COLS) state->parse_offsets->col_start[state->tileCols] = sbCols;
+		if (state->tileRows <= AV1_MAX_TILE_ROWS) state->parse_offsets->row_start[state->tileRows] = sbRows;
 	}
 }
 
@@ -3068,6 +3087,7 @@ static void av1_frame_size(GF_BitStream *bs, AV1State *state, Bool frame_size_ov
 {
 	if (frame_size_override_flag) {
 		u32 frame_width_minus_1, frame_height_minus_1;
+		if (state->parse_offsets) state->parse_offsets->frame_size = av1_bit_position(bs);
 		u8 n = state->frame_width_bits_minus_1 + 1;
 		frame_width_minus_1 = gf_bs_read_int_log(bs, n, "frame_width_minus_1");
 		n = state->frame_height_bits_minus_1 + 1;
@@ -3082,8 +3102,9 @@ static void av1_frame_size(GF_BitStream *bs, AV1State *state, Bool frame_size_ov
 	//compute_image_size(); //no bits
 }
 
-static void av1_render_size(GF_BitStream *bs)
+static void av1_render_size(GF_BitStream *bs, AV1State *state)
 {
+	if (state->parse_offsets) state->parse_offsets->render_size = av1_bit_position(bs);
 	Bool render_and_frame_size_different = gf_bs_read_int_log(bs, 1, "render_and_frame_size_different_flag");
 	if (render_and_frame_size_different == GF_TRUE) {
 		gf_bs_read_int_log(bs, 16, "render_width_minus_1");
@@ -3112,6 +3133,7 @@ static void frame_size_with_refs(GF_BitStream *bs, AV1State *state, Bool frame_s
 	for (i = 0; i < AV1_REFS_PER_FRAME; i++) {
 		found_ref = gf_bs_read_int_log_idx(bs, 1, "found_ref", i);
 		if (found_ref == 1) {
+			if (state->parse_offsets) state->parse_offsets->frame_size_ref = ref_frame_idx[i];
 			state->UpscaledWidth = state->RefUpscaledWidth[ref_frame_idx[i]];
 			state->width = state->UpscaledWidth;
 			state->height = state->RefFrameHeight[ref_frame_idx[i]];
@@ -3120,7 +3142,7 @@ static void frame_size_with_refs(GF_BitStream *bs, AV1State *state, Bool frame_s
 	}
 	if (found_ref == 0) {
 		av1_frame_size(bs, state, frame_size_override_flag);
-		av1_render_size(bs);
+		av1_render_size(bs, state);
 	}
 	else {
 		superres_params(bs, state);
@@ -3625,7 +3647,7 @@ static void av1_parse_uncompressed_header(GF_BitStream *bs, AV1State *state)
 	u8 allow_intrabc = 0;
 	if (frame_state->frame_type == AV1_KEY_FRAME) {
 		av1_frame_size(bs, state, frame_size_override_flag);
-		av1_render_size(bs);
+		av1_render_size(bs, state);
 		if (allow_screen_content_tools && state->UpscaledWidth == state->width) {
 			allow_intrabc = gf_bs_read_int_log(bs, 1, "allow_intrabc");
 		}
@@ -3633,7 +3655,7 @@ static void av1_parse_uncompressed_header(GF_BitStream *bs, AV1State *state)
 	else {
 		if (frame_state->frame_type == AV1_INTRA_ONLY_FRAME) {
 			av1_frame_size(bs, state, frame_size_override_flag);
-			av1_render_size(bs);
+			av1_render_size(bs, state);
 			if (allow_screen_content_tools && state->UpscaledWidth == state->width) {
 				allow_intrabc = gf_bs_read_int_log(bs, 1, "allow_intrabc");
 			}
@@ -3665,7 +3687,7 @@ static void av1_parse_uncompressed_header(GF_BitStream *bs, AV1State *state)
 			}
 			else {
 				av1_frame_size(bs, state, frame_size_override_flag);
-				av1_render_size(bs);
+				av1_render_size(bs, state);
 			}
 			frame_state->allow_high_precision_mv = 0;
 			if (!force_integer_mv) {
@@ -4244,7 +4266,7 @@ void gf_iamf_reset_state(IAMFState *state, Bool is_destroy)
 	}
 }
 
-static GF_Err av1_parse_tile_group(GF_BitStream *bs, AV1State *state, u64 obu_start, u64 obu_size)
+GF_Err av1_parse_tile_group(GF_BitStream *bs, AV1State *state, u64 obu_start, u64 obu_size)
 {
 	u32 TileNum, tg_start = 0, tg_end = 0;
 	u32 numTiles = state->tileCols * state->tileRows;
@@ -4268,7 +4290,8 @@ static GF_Err av1_parse_tile_group(GF_BitStream *bs, AV1State *state, u64 obu_st
 
 	gf_bs_align(bs);
 
-	if (tg_end >= GF_ARRAY_LENGTH(state->frame_state.tiles))
+	if (state->parse_offsets) state->parse_offsets->tile_group_start = tg_start;
+	if (tg_start > tg_end || tg_end >= numTiles || tg_end >= GF_ARRAY_LENGTH(state->frame_state.tiles))
 		return GF_NON_COMPLIANT_BITSTREAM;
 
 	state->frame_state.nb_tiles_in_obu = 0;
@@ -4289,7 +4312,6 @@ static GF_Err av1_parse_tile_group(GF_BitStream *bs, AV1State *state, u64 obu_st
 			tile_size = (u32)(tile_size_minus_1 + 1/* + state->tile_size_bytes*/);
 		}
 
-
 		if (tile_start_offset + tile_size > obu_size) {
 			GF_LOG(GF_LOG_ERROR, GF_LOG_CODING, ("[AV1] Error parsing tile group, tile %d start %d + size %d exceeds OBU length %d\n", TileNum, tile_start_offset, tile_size, obu_size));
 			e = GF_NON_COMPLIANT_BITSTREAM;
@@ -4307,14 +4329,20 @@ static GF_Err av1_parse_tile_group(GF_BitStream *bs, AV1State *state, u64 obu_st
 	return e;
 }
 
-static void av1_parse_frame_header(GF_BitStream *bs, AV1State *state)
+void av1_parse_frame_header(GF_BitStream *bs, AV1State *state)
 {
 	AV1StateFrame *frame_state = &state->frame_state;
 	if (frame_state->seen_frame_header == GF_FALSE) {
 		u64 pos = gf_bs_get_position(bs);
+		if (state->parse_offsets) {
+			state->parse_offsets->frame_size = state->parse_offsets->render_size = 0;
+			state->parse_offsets->frame_size_ref = -1;
+			state->parse_offsets->tile_info = state->parse_offsets->tile_info_end = 0;
+		}
 		state->frame_state.show_existing_frame = GF_FALSE;
 		frame_state->seen_frame_header = GF_TRUE;
 		av1_parse_uncompressed_header(bs, state);
+		if (state->parse_offsets) state->parse_offsets->header_end = av1_bit_position(bs);
 		state->frame_state.is_first_frame = GF_FALSE;
 		state->frame_state.uncompressed_header_bytes = (u32) (gf_bs_get_position(bs) - pos);
 
@@ -4494,7 +4522,7 @@ GF_Err gf_av1_parse_obu(GF_BitStream *bs, ObuType *obu_type, u64 *obu_size, u32 
 		state->layer_size[i] = (u32) (pos + *obu_size);
 	}
 	if (state->parse_metadata_filter) {
-		//for now no dependency on metadat to state
+		//for now no dependency on metadata to state
 		if (*obu_type != OBU_METADATA) {
 			gf_bs_seek(bs, pos + *obu_size);
 			return e;
@@ -4534,7 +4562,7 @@ GF_Err gf_av1_parse_obu(GF_BitStream *bs, ObuType *obu_type, u64 *obu_size, u32 
 	case OBU_FRAME:
 		e = av1_parse_frame(bs, state, pos, *obu_size);
 		if (gf_bs_is_overflow(bs) || (gf_bs_get_position(bs) != pos + *obu_size)) {
-			GF_LOG(GF_LOG_WARNING, GF_LOG_CODING, ("[AV1] Frame parsing did not consume the right number of bytes !\n"));
+			GF_LOG(GF_LOG_WARNING, GF_LOG_CODING, ("[AV1] Frame parsing did consume "LLU" bytes instead of "LLU" !\n", gf_bs_get_position(bs) - pos, *obu_size));
 			e = GF_NON_COMPLIANT_BITSTREAM;
 		}
 		gf_bs_seek(bs, pos + *obu_size);
@@ -4578,6 +4606,41 @@ GF_Err gf_av1_parse_obu(GF_BitStream *bs, ObuType *obu_type, u64 *obu_size, u32 
 		}
 	}
 	return e;
+}
+
+
+GF_Err bs_av1_obu_inspect(const u8 *data, u32 size, BSAV1OBU *obu)
+{
+	u32 pos = 1, i;
+	u64 payload = 0;
+	if (!size || (data[0] & 0x81) || !(data[0] & 2))
+		return GF_NON_COMPLIANT_BITSTREAM;
+
+	obu->type = (data[0] >> 3) & 15;
+	obu->spatial_id = obu->temporal_id = 0;
+	if (data[0] & 4) {
+		if (size < 2)
+			return GF_NON_COMPLIANT_BITSTREAM;
+
+		obu->temporal_id = data[1] >> 5;
+		obu->spatial_id = (data[1] >> 3) & 3;
+		pos++;
+	}
+
+	for (i=0; i<8; i++) {
+		u8 byte;
+		if (pos == size)
+			return GF_NON_COMPLIANT_BITSTREAM;
+		byte = data[pos++];
+		payload |= (u64) (byte & 127) << (7*i);
+		if (!(byte & 128)) {
+			if (payload > size-pos)
+			return GF_NON_COMPLIANT_BITSTREAM;
+			obu->size = pos + (u32) payload;
+			return GF_OK;
+		}
+	}
+	return GF_NON_COMPLIANT_BITSTREAM;
 }
 
 
@@ -6139,6 +6202,7 @@ static s32 gf_avc_read_sps_bs_internal(GF_BitStream *bs, AVCState *avc, u32 subs
 
 			if (gf_bs_read_int_log(bs, 1, "svc_vui_parameters_present")) {
 				u32 vui_ext_num_entries_minus1 = gf_bs_read_ue_log(bs, "vui_ext_num_entries_minus1");
+				if (vui_ext_num_entries_minus1 > 255) vui_ext_num_entries_minus1 = 255;
 
 				for (i = 0; i <= vui_ext_num_entries_minus1; i++) {
 					u8 vui_ext_nal_hrd_parameters_present_flag, vui_ext_vcl_hrd_parameters_present_flag, vui_ext_timing_info_present_flag;
@@ -6163,6 +6227,9 @@ static s32 gf_avc_read_sps_bs_internal(GF_BitStream *bs, AVCState *avc, u32 subs
 						gf_bs_read_int_log(bs, 1, "vui_ext_low_delay_hrd_flag");
 					}
 					gf_bs_read_int_log(bs, 1, "vui_ext_pic_struct_present_flag");
+					if (gf_bs_is_overflow(bs)) {
+						AVC_SPS_BROKEN
+					}
 				}
 			}
 		}
@@ -6264,13 +6331,20 @@ static s32 gf_avc_read_pps_bs_internal(GF_BitStream *bs, AVCState *avc, u32 nal_
 		u32 iGroup;
 		pps->mb_slice_group_map_type = gf_bs_read_ue_log(bs, "mb_slice_group_map_type");
 		if (pps->mb_slice_group_map_type == 0) {
-			for (iGroup = 0; iGroup <= pps->slice_group_count - 1; iGroup++)
+			for (iGroup = 0; iGroup <= pps->slice_group_count - 1; iGroup++) {
 				gf_bs_read_ue_log_idx(bs, "run_length_minus1", iGroup);
+				if (gf_bs_is_overflow(bs)) {
+					AVC_PPS_BROKEN
+				}
+			}
 		}
 		else if (pps->mb_slice_group_map_type == 2) {
 			for (iGroup = 0; iGroup < pps->slice_group_count - 1; iGroup++) {
 				gf_bs_read_ue_log_idx(bs, "top_left", iGroup);
 				gf_bs_read_ue_log_idx(bs, "bottom_right", iGroup);
+				if (gf_bs_is_overflow(bs)) {
+					AVC_PPS_BROKEN
+				}
 			}
 		}
 		else if (pps->mb_slice_group_map_type == 3 || pps->mb_slice_group_map_type == 4 || pps->mb_slice_group_map_type == 5) {
@@ -6282,6 +6356,9 @@ static s32 gf_avc_read_pps_bs_internal(GF_BitStream *bs, AVCState *avc, u32 nal_
 			pps->pic_size_in_map_units_minus1 = gf_bs_read_ue_log(bs, "pic_size_in_map_units_minus1");
 			for (i = 0; i <= pps->pic_size_in_map_units_minus1; i++) {
 				gf_bs_read_int_log_idx(bs, (u32)ceil(log(pps->slice_group_count) / log(2)), "slice_group_id", i);
+				if (gf_bs_is_overflow(bs)) {
+					AVC_PPS_BROKEN
+				}
 			}
 		}
 	}
@@ -6417,6 +6494,7 @@ static void avc_pred_weight_table(GF_BitStream *bs, u32 slice_type, u32 ChromaAr
 					gf_bs_read_se_log_idx2(bs, "chroma_offset_l0", i, j);
 				}
 		}
+		if (gf_bs_is_overflow(bs)) return;
 	}
 	if (slice_type % 5 == 1) {
 		for (i = 0; i <= num_ref_idx_l1_active_minus1; i++) {
@@ -6432,6 +6510,7 @@ static void avc_pred_weight_table(GF_BitStream *bs, u32 slice_type, u32 ChromaAr
 					}
 				}
 			}
+			if (gf_bs_is_overflow(bs)) return;
 		}
 	}
 }
@@ -6519,8 +6598,10 @@ static s32 avc_parse_slice(GF_BitStream *bs, AVCState *avc, Bool svc_idr_flag, A
 		Bool num_ref_idx_active_override_flag = gf_bs_read_int_log(bs, 1, "num_ref_idx_active_override_flag");
 		if (num_ref_idx_active_override_flag) {
 			num_ref_idx_l0_active_minus1 = gf_bs_read_ue_log(bs, "num_ref_idx_l0_active_minus1");
+			if (num_ref_idx_l0_active_minus1 > 31) num_ref_idx_l0_active_minus1 = 31;
 			if (si->slice_type % 5 == GF_AVC_TYPE_B) {
 				num_ref_idx_l1_active_minus1 = gf_bs_read_ue_log(bs, "num_ref_idx_l1_active_minus1");
+				if (num_ref_idx_l1_active_minus1 > 31) num_ref_idx_l1_active_minus1 = 31;
 			}
 		}
 	}
@@ -7250,6 +7331,7 @@ static void sub_layer_hrd_parameters(GF_BitStream *bs, int subLayerId, u32 cpb_c
 			gf_bs_read_ue_log_idx3(bs, "bit_rate_du_value_minus1", idx1, idx2, i);
 		}
 		gf_bs_read_int_log_idx3(bs, 1, "cbr_flag", idx1, idx2, i);
+		if (gf_bs_is_overflow(bs)) return;
 	}
 }
 
@@ -7295,6 +7377,7 @@ static void hevc_parse_hrd_parameters(GF_BitStream *bs, Bool commonInfPresentFla
 			low_delay_hrd_flag_i = gf_bs_read_int_log_idx(bs, 1, "low_delay_hrd_flag", idx);
 		if (!low_delay_hrd_flag_i) {
 			cpb_cnt_minus1_i = gf_bs_read_ue_log_idx(bs, "cpb_cnt_minus1", idx);
+			if (cpb_cnt_minus1_i > 31) cpb_cnt_minus1_i = 31;
 		}
 		if (nal_hrd_parameters_present_flag) {
 			sub_layer_hrd_parameters(bs, i, cpb_cnt_minus1_i, sub_pic_hrd_params_present_flag, idx, i);
@@ -8392,6 +8475,7 @@ s32 hevc_parse_slice_segment(GF_BitStream *bs, HEVCState *hevc, HEVCSliceInfo *s
 
 	if (pps->tiles_enabled_flag || pps->entropy_coding_sync_enabled_flag) {
 		u32 num_entry_point_offsets = gf_bs_read_ue_log(bs, "num_entry_point_offsets");
+		if (num_entry_point_offsets > 1024) num_entry_point_offsets = 1024;
 		if (num_entry_point_offsets > 0) {
 			u32 offset = gf_bs_read_ue_log(bs, "offset") + 1;
 			u32 segments = offset >> 4;
@@ -8408,6 +8492,7 @@ s32 hevc_parse_slice_segment(GF_BitStream *bs, HEVCState *hevc, HEVCSliceInfo *s
 					/* res += */ gf_bs_read_int(bs, remain);
 				}
 				// entry_point_offset = val + 1; // +1; // +1 to get the size
+				if (gf_bs_is_overflow(bs)) return -1;
 			}
 		}
 	}
@@ -8822,6 +8907,39 @@ u32 gf_hevc_reformat_sei(char *buffer, u32 nal_size, Bool isobmf_rewrite, SEI_Fi
 	return gf_hevc_vvc_reformat_sei(buffer, nal_size, isobmf_rewrite, GF_TRUE, sei_filter);
 }
 
+GF_Err gf_hevc_filter_suffix_hash(char *data, u32 *nal_length, Bool keep_hash)
+{
+	if (*nal_length < 3)
+		return GF_NON_COMPLIANT_BITSTREAM;
+
+	if (!keep_hash) {
+		u32 hash_type = 132;
+		SEI_Filter sei_filter = {0};
+		char *check;
+		u32 check_size;
+
+		sei_filter.seis.vals = &hash_type;
+		sei_filter.seis.nb_items = 1;
+		*nal_length = gf_hevc_reformat_sei(data, *nal_length, GF_TRUE, &sei_filter);
+
+		/* The helper can retain the original NAL on parse failure. */
+		if (*nal_length) {
+			check = gf_malloc(*nal_length);
+			if (!check) return GF_OUT_OF_MEM;
+			memcpy(check, data, *nal_length);
+			sei_filter.is_whitelist = GF_TRUE;
+			check_size = gf_hevc_reformat_sei(check, *nal_length, GF_TRUE, &sei_filter);
+			gf_free(check);
+			if (check_size) {
+				GF_LOG(GF_LOG_ERROR, GF_LOG_MEDIA,
+					("[HEVC] Cannot safely remove decoded picture hash SEI\n"));
+				return GF_NON_COMPLIANT_BITSTREAM;
+			}
+		}
+	}
+	return GF_OK;
+}
+
 static void hevc_compute_poc(HEVCSliceInfo *si)
 {
 	u32 max_poc_lsb = 1 << (si->sps->log2_max_pic_order_cnt_lsb);
@@ -9178,6 +9296,7 @@ static Bool hevc_parse_vps_extension(HEVC_VPS *vps, GF_BitStream *bs)
 			while ((1 << nb_bits) < (num_layers_in_tree_partition[j] + 1))
 				nb_bits++;
 			gf_bs_read_int_log_idx2(bs, nb_bits, "highest_layer_idx_plus1", i, j);
+			if (gf_bs_is_overflow(bs)) return GF_FALSE;
 		}
 
 
@@ -9585,7 +9704,7 @@ static const struct {
 static s32 gf_hevc_read_sps_bs_internal(GF_BitStream *bs, HEVCState *hevc, u8 layer_id, u32 *vui_flag_pos)
 {
 	s32 vps_id, sps_id = -1;
-	u32 i, nb_CTUs, depth;
+	u32 i, nb_CTUs, depth, coded_width, coded_height;
 	HEVC_SPS *sps;
 	HEVC_VPS *vps;
 	HEVC_ProfileTierLevel ptl;
@@ -9654,10 +9773,13 @@ static s32 gf_hevc_read_sps_bs_internal(GF_BitStream *bs, HEVCState *hevc, u8 la
 		}
 		sps->width = vps->rep_formats[sps->rep_format_idx].pic_width_luma_samples;
 		sps->height = vps->rep_formats[sps->rep_format_idx].pic_height_luma_samples;
+		coded_width = sps->width;
+		coded_height = sps->height;
 		sps->chroma_format_idc = vps->rep_formats[sps->rep_format_idx].chroma_format_idc;
 		sps->bit_depth_luma = vps->rep_formats[sps->rep_format_idx].bit_depth_luma;
 		sps->bit_depth_chroma = vps->rep_formats[sps->rep_format_idx].bit_depth_chroma;
 		sps->separate_colour_plane_flag = vps->rep_formats[sps->rep_format_idx].separate_colour_plane_flag;
+		sps->cw_flag = GF_FALSE;
 
 		//TODO this is crude ...
 		sps->ptl = vps->ext_ptl[0];
@@ -9668,6 +9790,8 @@ static s32 gf_hevc_read_sps_bs_internal(GF_BitStream *bs, HEVCState *hevc, u8 la
 			sps->separate_colour_plane_flag = gf_bs_read_int_log(bs, 1, "separate_colour_plane_flag");
 		sps->width = gf_bs_read_ue_log(bs, "width");
 		sps->height = gf_bs_read_ue_log(bs, "height");
+		coded_width = sps->width;
+		coded_height = sps->height;
 		if ((sps->cw_flag = gf_bs_read_int_log(bs, 1, "conformance_window_flag"))) {
 			u32 SubWidthC, SubHeightC;
 
@@ -9687,6 +9811,11 @@ static s32 gf_hevc_read_sps_bs_internal(GF_BitStream *bs, HEVCState *hevc, u8 la
 			sps->cw_top = gf_bs_read_ue_log(bs, "conformance_window_top");
 			sps->cw_bottom = gf_bs_read_ue_log(bs, "conformance_window_bottom");
 
+			if (((u64) sps->cw_left + sps->cw_right) * SubWidthC >= sps->width
+			    || ((u64) sps->cw_top + sps->cw_bottom) * SubHeightC >= sps->height) {
+				GF_LOG(GF_LOG_ERROR, GF_LOG_CODING, ("[HEVC] Invalid conformance window\n"));
+				HEVC_SPS_BROKEN
+			}
 			sps->width -= SubWidthC * (sps->cw_left + sps->cw_right);
 			sps->height -= SubHeightC * (sps->cw_top + sps->cw_bottom);
 		}
@@ -9736,7 +9865,7 @@ static s32 gf_hevc_read_sps_bs_internal(GF_BitStream *bs, HEVCState *hevc, u8 la
 	}
 	sps->max_CU_depth = sps->log2_diff_max_min_luma_coding_block_size + depth;
 
-	nb_CTUs = ((sps->width + sps->max_CU_width - 1) / sps->max_CU_width) * ((sps->height + sps->max_CU_height - 1) / sps->max_CU_height);
+	nb_CTUs = ((coded_width + sps->max_CU_width - 1) / sps->max_CU_width) * ((coded_height + sps->max_CU_height - 1) / sps->max_CU_height);
 	sps->bitsSliceSegmentAddress = 0;
 	while (nb_CTUs > (u32)(1 << sps->bitsSliceSegmentAddress)) {
 		sps->bitsSliceSegmentAddress++;
@@ -9787,9 +9916,13 @@ static s32 gf_hevc_read_sps_bs_internal(GF_BitStream *bs, HEVCState *hevc, u8 la
 	sps->long_term_ref_pics_present_flag = gf_bs_read_int_log(bs, 1, "long_term_ref_pics_present_flag");
 	if (sps->long_term_ref_pics_present_flag) {
 		sps->num_long_term_ref_pic_sps = gf_bs_read_ue_log(bs, "num_long_term_ref_pic_sps");
+		if (sps->num_long_term_ref_pic_sps > 32) sps->num_long_term_ref_pic_sps = 32;
 		for (i = 0; i < sps->num_long_term_ref_pic_sps; i++) {
 			gf_bs_read_int_log_idx(bs, sps->log2_max_pic_order_cnt_lsb, "lt_ref_pic_poc_lsb_sps", i);
 			gf_bs_read_int_log_idx(bs, 1, "used_by_curr_pic_lt_sps_flag", i);
+			if (gf_bs_is_overflow(bs)) {
+				HEVC_SPS_BROKEN
+			}
 		}
 	}
 	sps->temporal_mvp_enable_flag = gf_bs_read_int_log(bs, 1, "temporal_mvp_enable_flag");
@@ -10008,7 +10141,7 @@ static s32 gf_hevc_read_pps_bs_internal(GF_BitStream *bs, HEVCState *hevc)
 			HEVC_PPS_BROKEN
 		}
 		pps->num_tile_rows = 1 + gf_bs_read_ue_log(bs, "num_tile_rows_minus1");
-		if (pps->num_tile_rows > 20) {
+		if (pps->num_tile_rows > 22) {
 			GF_LOG(GF_LOG_ERROR, GF_LOG_CODING, ("[HEVC] Invalid num_tile_rows %u\n", pps->num_tile_rows));
 			HEVC_PPS_BROKEN
 		}
@@ -10057,9 +10190,13 @@ static s32 gf_hevc_read_pps_bs_internal(GF_BitStream *bs, HEVCState *hevc)
 		if (flag) {
 			gf_bs_read_ue_log(bs, "diff_cu_chroma_qp_offset_depth");
 			u32 nb_chroma = 1 + gf_bs_read_ue_log(bs, "chroma_qp_offset_list_len_minus1");
+			if (nb_chroma > 64) nb_chroma = 64;
 			for (i=0; i<nb_chroma; i++) {
 				gf_bs_read_se_log_idx(bs, "cb_qp_offset_list", i);
 				gf_bs_read_se_log_idx(bs, "cr_qp_offset_list", i);
+				if (gf_bs_is_overflow(bs)) {
+					HEVC_PPS_BROKEN
+				}
 			}
 		}
 		gf_bs_read_ue_log(bs, "log2_sao_offset_scale_luma");
@@ -10071,6 +10208,7 @@ static s32 gf_hevc_read_pps_bs_internal(GF_BitStream *bs, HEVCState *hevc)
 			gf_bs_read_int_log(bs, 6, "pps_scaling_list_ref_layer_id");
 		}
 		u32 nb_refs = gf_bs_read_ue_log(bs, "num_ref_loc_offsets");
+		if (nb_refs > 64) nb_refs = 64;
 		for (i=0; i<nb_refs; i++) {
 			gf_bs_read_int_log_idx(bs, 6, "ref_loc_offset_layer_id", i);
 			if (gf_bs_read_int_log_idx(bs, 1, "scaled_ref_layer_offset_present_flag", i)) {
@@ -10091,11 +10229,18 @@ static s32 gf_hevc_read_pps_bs_internal(GF_BitStream *bs, HEVCState *hevc)
 				gf_bs_read_ue_log_idx(bs, "phase_hor_chroma_plus8", i);
 				gf_bs_read_ue_log_idx(bs, "phase_ver_chroma_plus8", i);
 			}
+			if (gf_bs_is_overflow(bs)) {
+				HEVC_PPS_BROKEN
+			}
 		}
 		if (gf_bs_read_int_log(bs, 1, "colour_mapping_enabled_flag")) {
 			u32 nb_vals = gf_bs_read_ue_log(bs, "num_cm_ref_layers_minus1");
+			if (nb_vals > 64) nb_vals = 64;
 			for (i=0; i<nb_vals; i++) {
 				gf_bs_read_int_log_idx(bs, 6, "cm_ref_layer_id", i);
+				if (gf_bs_is_overflow(bs)) {
+					HEVC_PPS_BROKEN
+				}
 			}
 			u32 cm_octant_depth = gf_bs_read_int_log(bs, 2, "cm_octant_depth");
 			u32 cm_y_part_num_log2 = gf_bs_read_int_log(bs, 2, "cm_y_part_num_log2");
@@ -10132,6 +10277,9 @@ static s32 gf_hevc_read_pps_bs_internal(GF_BitStream *bs, HEVCState *hevc)
 						u32 j, depthMaxValue = (1 << (pps_bit_depth_for_depth_layers) ) - 1;
 						for (j=0; j<depthMaxValue; j++) {
 							gf_bs_read_int_log_idx2(bs, 1, "dlt_value_flag", i, j);
+							if (gf_bs_is_overflow(bs)) {
+								HEVC_PPS_BROKEN
+							}
 						}
 					} else {
 						u32 num_val_delta_dlt = gf_bs_read_int_log_idx(bs, pps_bit_depth_for_depth_layers, "num_val_delta_dlt", i);
@@ -10156,10 +10304,16 @@ static s32 gf_hevc_read_pps_bs_internal(GF_BitStream *bs, HEVCState *hevc)
 								while ( val >>= 1) nb_bits++;
 								for (k=1; k<num_val_delta_dlt; k++) {
 									gf_bs_read_int_log_idx2(bs, nb_bits, "delta_val_diff_minus_min", i, k);
+									if (gf_bs_is_overflow(bs)) {
+										HEVC_PPS_BROKEN
+									}
 								}
 							}
 						}
 					}
+				}
+				if (gf_bs_is_overflow(bs)) {
+					HEVC_PPS_BROKEN
 				}
 			}
 		}
@@ -10174,6 +10328,7 @@ static s32 gf_hevc_read_pps_bs_internal(GF_BitStream *bs, HEVCState *hevc)
 		}
 		if (gf_bs_read_int_log(bs, 1, "pps_palette_predictor_initializers_present_flag")) {
 			u32 pps_num_palette_predictor_initializers = gf_bs_read_ue_log(bs, "pps_num_palette_predictor_initializers");
+			if (pps_num_palette_predictor_initializers > 128) pps_num_palette_predictor_initializers = 128;
 			if (pps_num_palette_predictor_initializers>0) {
 				Bool mono_flag = gf_bs_read_int_log(bs, 1, "monochrome_palette_flag");
 				u32 luma_bpp = 8 + gf_bs_read_ue_log(bs, "luma_bit_depth_entry");
@@ -10184,6 +10339,9 @@ static s32 gf_hevc_read_pps_bs_internal(GF_BitStream *bs, HEVCState *hevc)
 				for (i=0; i<numComps; i++) {
 					for (j=0; j<pps_num_palette_predictor_initializers; j++) {
 						gf_bs_read_int_log_idx2(bs, i ? chroma_bpp : luma_bpp, "pps_palette_predictor_initializer", i, j);
+						if (gf_bs_is_overflow(bs)) {
+							HEVC_PPS_BROKEN
+						}
 					}
 				}
 			}
@@ -11188,8 +11346,15 @@ Bool gf_vorbis_parse_header(GF_VorbisParser *vp, u8 *data, u32 data_len)
 		vp->avg_r = oggpack_read(&opb, 32);
 		vp->low_r = oggpack_read(&opb, 32);
 
-		vp->min_block = 1<<oggpack_read(&opb, 4);
-		vp->max_block = 1<<oggpack_read(&opb, 4);
+		s32 r1 = oggpack_read(&opb, 4);
+		s32 r2 = oggpack_read(&opb, 4);
+
+		u32 u1 = MAX(0, r1);
+		u32 u2 = MAX(0, r2);
+
+		vp->min_block = 1<<u1;
+		vp->max_block = 1<<u2;
+
 		if (vp->sample_rate < 1 || vp->channels < 1 || vp->min_block < 8 || vp->max_block < vp->min_block
 		    || oggpack_read(&opb, 1) != 1) {
 			return GF_FALSE;
@@ -12192,6 +12357,7 @@ static void vvc_parse_general_timing_hrd_parameters(GF_BitStream *bs, VVC_SPS *s
 		if (*general_du_hrd_params_present_flag)
 			gf_bs_read_int_log(bs, 4, "cpb_size_du_scale");
 		*hrd_cpb_cnt_minus1 = gf_bs_read_ue_log(bs, "hrd_cpb_cnt_minus1");
+		if (*hrd_cpb_cnt_minus1 > 31) *hrd_cpb_cnt_minus1 = 31;
 	}
 }
 
@@ -12206,6 +12372,7 @@ static void vvc_parse_sublayer_hrd_parameters(GF_BitStream *bs, u32 subLayerId, 
 			gf_bs_read_ue_log_idx2(bs, "bit_rate_du_value_minus1", subLayerId, j);
 		}
 		gf_bs_read_int_log_idx2(bs, 1, "cbr_flag", subLayerId, j);
+		if (gf_bs_is_overflow(bs)) return;
 	}
 }
 
@@ -12844,6 +13011,7 @@ static s32 gf_vvc_read_pps_bs_internal(GF_BitStream *bs, VVCState *vvc)
 
 		if (pps->rect_slice_flag && !pps->single_slice_per_subpic_flag) {
 			pps->num_slices_in_pic = 1 + gf_bs_read_ue_log(bs, "pps_num_slices_in_pic_minus1");
+			if (pps->num_slices_in_pic > 1024) pps->num_slices_in_pic = 1024;
 			u8 tile_idx_delta_present_flag = 0;
 			if (pps->num_slices_in_pic > 1) {
 				tile_idx_delta_present_flag = gf_bs_read_int_log(bs, 1, "pps_tile_idx_delta_present_flag");
@@ -12871,12 +13039,18 @@ static s32 gf_vvc_read_pps_bs_internal(GF_BitStream *bs, VVCState *vvc)
 					u32 j, num_exp_slices_in_tile = gf_bs_read_ue_log_idx(bs, "pps_num_exp_slices_in_tile", i);
 					for (j=0; j<num_exp_slices_in_tile; j++) {
 						gf_bs_read_ue_log_idx2 (bs, "pps_exp_slice_height_in_ctus_minus1", i, j);
+						if (gf_bs_is_overflow(bs)) {
+							VVC_PPS_BROKEN
+						}
 					}
 					//TODO FIXME i += NumSlicesInTile[ i ] − 1
 				}
 
 				if (tile_idx_delta_present_flag && (i < pps->num_slices_in_pic)) {
 					gf_bs_read_se_log_idx(bs, "pps_tile_idx_delta_val", i);
+				}
+				if (gf_bs_is_overflow(bs)) {
+					VVC_PPS_BROKEN
 				}
 
 			}
@@ -12919,11 +13093,15 @@ static s32 gf_vvc_read_pps_bs_internal(GF_BitStream *bs, VVCState *vvc)
 		pps->cu_chroma_qp_offset_list_enabled_flag = gf_bs_read_int_log(bs, 1, "pps_cu_chroma_qp_offset_list_enabled_flag");
 		if (pps->cu_chroma_qp_offset_list_enabled_flag) {
 			u32 pps_chroma_qp_offset_list_len = 1 + gf_bs_read_ue_log(bs, "pps_chroma_qp_offset_list_len_minus1");
+			if (pps_chroma_qp_offset_list_len > 64) pps_chroma_qp_offset_list_len = 64;
 			for (i=0; i<pps_chroma_qp_offset_list_len; i++) {
 				gf_bs_read_se_log_idx(bs, "pps_cb_qp_offset_list", i);
 				gf_bs_read_se_log_idx(bs, "pps_cr_qp_offset_list", i);
 				if (joint_cbcr_qp_offset_present_flag) {
 					gf_bs_read_se_log_idx(bs, "pps_joint_cbcr_qp_offset_list", i);
+				}
+				if (gf_bs_is_overflow(bs)) {
+					VVC_PPS_BROKEN
 				}
 			}
 		}
@@ -13209,12 +13387,22 @@ static s32 vvc_parse_picture_header(GF_BitStream *bs, VVCState *vvc, VVCSliceInf
 	if (si->sps->virtual_boundaries_enabled_flag && !si->sps->virtual_boundaries_present_flag) {
 		if (gf_bs_read_int_log(bs, 1, "ph_virtual_boundaries_present_flag")) {
 			u32 i, nb_virt_boundaries = gf_bs_read_ue_log(bs, "ph_num_ver_virtual_boundaries");
+			if (nb_virt_boundaries > MAX_SPS_VIRTUAL_BOUNDARIES) {
+				GF_LOG(GF_LOG_ERROR, GF_LOG_CODING, ("[VVC] ph_num_ver_virtual_boundaries value %u is above max (%u)\n", nb_virt_boundaries, MAX_SPS_VIRTUAL_BOUNDARIES));
+				return -1;
+			}
 			for (i=0; i<nb_virt_boundaries; i++) {
 				gf_bs_read_ue_log_idx(bs, "ph_virtual_boundary_pos_x_minus1", i);
+				if (gf_bs_is_overflow(bs)) return -1;
 			}
 			nb_virt_boundaries = gf_bs_read_ue_log(bs, "ph_num_hor_virtual_boundaries");
+			if (nb_virt_boundaries > MAX_SPS_VIRTUAL_BOUNDARIES) {
+				GF_LOG(GF_LOG_ERROR, GF_LOG_CODING, ("[VVC] ph_num_hor_virtual_boundaries value %u is above max (%u)\n", nb_virt_boundaries, MAX_SPS_VIRTUAL_BOUNDARIES));
+				return -1;
+			}
 			for (i=0; i<nb_virt_boundaries; i++) {
 				gf_bs_read_ue_log_idx(bs, "ph_virtual_boundary_pos_x_minus1", i);
+				if (gf_bs_is_overflow(bs)) return -1;
 			}
 		}
 	}
@@ -13333,9 +13521,11 @@ static s32 vvc_parse_picture_header(GF_BitStream *bs, VVCState *vvc, VVCSliceInf
 	}
 	if (si->pps->picture_header_extension_present_flag) {
 		u32 i=0, num_ext = gf_bs_read_ue_log(bs, "ph_extension_length");
+		if (num_ext > 4096) num_ext = 4096;
 		while (i<num_ext) {
 			gf_bs_read_int_log_idx(bs, 8, "ph_extension_data_byte", i);
 			i++;
+			if (gf_bs_is_overflow(bs)) return -1;
 		}
 	}
 	return 0;
@@ -13735,9 +13925,11 @@ static s32 vvc_parse_slice(GF_BitStream *bs, VVCState *vvc, VVCSliceInfo *si)
 	}
 	if (si->pps->slice_header_extension_present_flag) {
 		u32 j=0, slice_header_extension_length = gf_bs_read_ue_log(bs, "sh_slice_header_extension_length");
+		if (slice_header_extension_length > 4096) slice_header_extension_length = 4096;
 		while (j<slice_header_extension_length) {
 			gf_bs_read_int_log_idx(bs, 8, "sh_slice_header_extension_data_byte", j);
 			j++;
+			if (gf_bs_is_overflow(bs)) return -1;
 		}
 	}
 
@@ -14275,12 +14467,12 @@ void gf_vvc_parse_ps(GF_VVCConfig* vvccfg, VVCState* vvc, u32 nal_type)
 #define AC4_CH_MODE_3_0       2
 #define AC4_CH_MODE_5_0       3
 #define AC4_CH_MODE_5_1       4
-#define AC4_CH_MODE_70_34     5
-#define AC4_CH_MODE_71_34     6
-#define AC4_CH_MODE_70_52     7
-#define AC4_CH_MODE_71_52     8
-#define AC4_CH_MODE_70_322    9
-#define AC4_CH_MODE_71_322    10
+#define AC4_CH_MODE_7_0_34     5
+#define AC4_CH_MODE_7_1_34     6
+#define AC4_CH_MODE_7_0_52     7
+#define AC4_CH_MODE_7_1_52     8
+#define AC4_CH_MODE_7_0_322    9
+#define AC4_CH_MODE_7_1_322    10
 #define AC4_CH_MODE_7_0_4     11
 #define AC4_CH_MODE_7_1_4     12
 #define AC4_CH_MODE_9_0_4     13
@@ -14291,24 +14483,25 @@ void gf_vvc_parse_ps(GF_VVCConfig* vvccfg, VVCState* vvc, u32 nal_type)
 #define GF_AP4_CH_MODE_LENGTH 	16   /* AC-4 ch_mode length  */
 
 // speaker group index mask, indexed by ch_mode - TS 103 190-2 A.27
+// only for ac4_substream_info_chan()
 const s32 AC4_SPEAKER_GROUP_INDEX_MASK_BY_CH_MODE[] =
 {
-    2,        // 0b10 - 1.0
-    1,        // 0b01 - 2.0
-    3,        // 0b11 - 3.0
-    7,        // 0b0000111 - 5.0
-    71,       // 0b1000111 - 5.1
-    15,       // 0b0001111 - 7.0: 3/4/0
-    79,       // 0b1001111 - 7.1: 3/4/0.1
-    131079,   // 0b100000000000000111 - 7.0: 5/2/0
-    131143,   // 0b100000000001000111 - 7.1: 5/2/0.1
-    262151,   // 0b1000000000000000111 - 7.0: 3/2/2
-    262215,   // 0b1000000000001000111 - 7.1: 3/2/2.1
-    63,       // 0b0111111 - 7.0.4
-    127,      // 0b1111111 - 7.1.4
-    65599,    // 0b10000000000111111 - 9.0.4
-    65663,    // 0b10000000001111111 - 9.1.4
-    196479,   // 0b101111111101111111 - 22.2
+	2,        // 0: 0b10 - 1.0
+    1,        // 1: 0b01 - 2.0
+    3,        // 2: 0b11 - 3.0
+    7,        // 3: 0b0000111 - 5.0
+    71,       // 4: 0b1000111 - 5.1
+    15,       // 5: 0b0001111 - 7.0: 3/4/0
+    79,       // 6: 0b1001111 - 7.1: 3/4/0.1
+    131079,   // 7: 0b100000000000000111 - 7.0: 5/2/0
+    131143,   // 8: 0b100000000001000111 - 7.1: 5/2/0.1
+    262151,   // 9: 0b1000000000000000111 - 7.0: 3/2/2
+    262215,   // 10: 0b1000000000001000111 - 7.1: 3/2/2.1
+    63,       // 11: 0b0111111 - 7.0.4
+    127,      // 12: 0b1111111 - 7.1.4
+    65599,    // 13: 0b10000000000111111 - 9.0.4
+    65663,    // 14: 0b10000000001111111 - 9.1.4
+    196479,   // 15: 0b101111111101111111 - 22.2
     0         // reserved
 };
 
@@ -14423,6 +14616,16 @@ static u32 gf_ac4_variable_bits(GF_BitStream *bs, int bits)
 	return value;
 }
 
+/* shared by all substream_info() variants: substream_index is a 2-bit value with a 3=>escape code extension - ETSI TS 103 190-2 E.10 */
+static u32 gf_ac4_read_substream_index(GF_BitStream *bs)
+{
+	u32 substream_index = gf_bs_read_int_log(bs, 2, "substream_index");
+	if (substream_index == 3) {
+		substream_index += gf_ac4_variable_bits(bs, 2);
+	}
+	return substream_index;
+}
+
 static Bool gf_ac4_frame_rate_multiply_info(GF_BitStream *bs, GF_AC4PresentationV1* pinfo, u32 frame_rate_idx)
 {
 	u8 multiplier_bit;
@@ -14430,7 +14633,7 @@ static Bool gf_ac4_frame_rate_multiply_info(GF_BitStream *bs, GF_AC4Presentation
 		case 2:
 		case 3:
 		case 4:
-			// The value of dsi_frame_rate_multiply_info is defined by ETSI TS 103 190-1 V1.3.1 (2018-02) E.4
+			// The value of dsi_frame_rate_multiply_info is defined by ETSI TS 103 190-1 V1.4.1 (2025-07) Table E.5b
 			if (gf_bs_read_int_log(bs, 1, "b_multiplier")) {
 				multiplier_bit = gf_bs_read_int_log(bs, 1, "multiplier_bit");
 				pinfo->dsi_frame_rate_multiply_info = (multiplier_bit == 0)? 1: 2;
@@ -14459,59 +14662,45 @@ static Bool gf_ac4_frame_rate_multiply_info(GF_BitStream *bs, GF_AC4Presentation
 static Bool gf_ac4_presentation_version(GF_BitStream *bs, GF_AC4PresentationV1* pinfo, u8 bitstream_version)
 {
 	pinfo->presentation_version = 0;
-	while(gf_bs_read_int(bs, 1) == 1){
+	while(gf_bs_read_int_log(bs, 1, "b_tmp") == 1){
 		pinfo->presentation_version ++;
 	}
 	return GF_TRUE;
 }
 
-static Bool gf_ac4_emdf_payloads_substream_info(GF_BitStream *bs)
+static Bool gf_ac4_emdf_payloads_substream_info(GF_BitStream *bs, GF_AC4SubStream *substream)
 {
-	if (gf_bs_read_int_log(bs, 2, "substream_index") == 3) {
-		gf_ac4_variable_bits(bs, 2);
+	substream->type = GF_AC4_EMDF_PAYLOADS_SUBSTREAM_INFO;
+	substream->substream_index = gf_ac4_read_substream_index(bs);
+
+	return GF_TRUE;
+}
+
+static Bool gf_ac4_emdf_reserved(GF_BitStream *bs)
+{
+	u8 n_skip_bytes_length_primary, n_skip_bytes_length_secondary;
+	u32 n_skip_bytes = 0, i;
+
+	n_skip_bytes_length_primary = gf_bs_read_int_log(bs, 2, "n_skip_bytes_length_primary");
+	n_skip_bytes_length_secondary = gf_bs_read_int_log(bs, 2, "n_skip_bytes_length_secondary");
+
+	if (n_skip_bytes_length_primary > 0) {
+		n_skip_bytes += 1 << (2*(n_skip_bytes_length_primary - 1));
+	}
+	if (n_skip_bytes_length_secondary > 0) {
+		n_skip_bytes += 1 << (2*(n_skip_bytes_length_secondary - 1));
+	}
+
+	for (i = 0; i < n_skip_bytes; i++) {
+		gf_bs_read_int_log(bs, 8, "reserved");
 	}
 	return GF_TRUE;
 }
 
-static Bool gf_ac4_emdf_protection(GF_BitStream *bs)
+static Bool gf_ac4_emdf_info(GF_BitStream *bs, GF_List *substreams_list, u32 *emdf_version, u32 *key_id)
 {
-	u8 protection_length_primary, protection_length_secondary;
-	protection_length_primary = gf_bs_read_int_log(bs, 2, "protection_length_primary");
-	protection_length_secondary = gf_bs_read_int_log(bs, 2, "protection_length_secondary");
+	GF_AC4SubStream *substream;
 
-	switch (protection_length_primary) {
-		case 1:
-			gf_bs_read_int_log(bs, 8, "protection_bits_primary");
-			break;
-		case 2:
-			for (unsigned idx = 0; idx < 4; idx ++)  { gf_bs_read_int_log(bs, 8, "protection_bits_primary"); }
-			break;
-		case 3:
-			for (unsigned idx = 0; idx < 16; idx ++) { gf_bs_read_int_log(bs, 8, "protection_bits_primary"); }
-			break;
-		default:
-			break;
-	}
-	switch (protection_length_secondary) {
-		case 0:
-			break;
-		case 1:
-			gf_bs_read_int_log(bs, 8, "protection_bits_secondary");
-			break;
-		case 2:
-			for (unsigned idx = 0; idx < 4; idx ++)  { gf_bs_read_int_log(bs, 8, "protection_bits_secondary"); }
-			break;
-		case 3:
-			for (unsigned idx = 0; idx < 16; idx ++) { gf_bs_read_int_log(bs, 8, "protection_bits_secondary"); }
-			break;
-		default:
-			break;
-	}
-	return GF_TRUE;
-}
-
-static Bool gf_ac4_emdf_info(GF_BitStream *bs, u32 *emdf_version, u32 *key_id)
-{
 	*emdf_version = gf_bs_read_int_log(bs, 2, "emdf_version");
 	if (*emdf_version == 3) {
 		*emdf_version += gf_ac4_variable_bits(bs, 2);
@@ -14522,15 +14711,20 @@ static Bool gf_ac4_emdf_info(GF_BitStream *bs, u32 *emdf_version, u32 *key_id)
 	}
 
 	if (gf_bs_read_int_log(bs, 1, "b_emdf_payloads_substream_info")) {
-		gf_ac4_emdf_payloads_substream_info(bs);
+		GF_SAFEALLOC(substream, GF_AC4SubStream);
+		if (!substream) return GF_FALSE;
+
+		gf_ac4_emdf_payloads_substream_info(bs, substream);
+		gf_list_add(substreams_list, substream);
 	}
-	gf_ac4_emdf_protection(bs);
+	gf_ac4_emdf_reserved(bs);
+
 	return GF_TRUE;
 }
 
 static Bool gf_ac4_frame_rate_fractions_info(GF_BitStream *bs, GF_AC4PresentationV1* pinfo, u32 frame_rate_index)
 {
-	// The dsi_frame_rate_fraction_info is defined by ETSI TS 103 190-2 V1.2.1 (2018-02) E.10.7
+	// The dsi_frame_rate_fraction_info is defined by ETSI TS 103 190-2 V1.3.1 (2025-07) Table E.13
 	pinfo->dsi_frame_rate_fraction_info = 0;
 	switch (frame_rate_index) {
 		case 5:
@@ -14563,21 +14757,22 @@ static Bool gf_ac4_frame_rate_fractions_info(GF_BitStream *bs, GF_AC4Presentatio
 }
 
 static Bool gf_ac4_get_channel_mode(GF_BitStream *bs,
+									GF_AC4SubStream *substream,
 									u32 presentation_version,
-									u8 *dolby_atmos_indicator)
+									u8 *immersive_audio_indicator_ims)
 {
-	// ETSI TS 103 190-2 V1.2.1 (2018-02) 6.3.2.7.2 Table 78
-	u32 channel_mode_code = 0;
-	channel_mode_code = gf_bs_read_int(bs, 1);
-	if (channel_mode_code == 0) {   // Mono 0b0
+	// ETSI TS 103 190-2 V1.3.1 (2025-07) Table 56
+	u32 channel_mode = 0;
+	channel_mode = gf_bs_read_int(bs, 1);
+	if (channel_mode == 0) {   // Mono 0b0
 		return AC4_CH_MODE_MONO;
 	}
-	channel_mode_code = (channel_mode_code << 1) | gf_bs_read_int(bs, 1);
-	if (channel_mode_code == 2) {   // Stereo  0b10
+	channel_mode = (channel_mode << 1) | gf_bs_read_int(bs, 1);
+	if (channel_mode == 2) {   // Stereo  0b10
 		return AC4_CH_MODE_STEREO;
 	}
-	channel_mode_code = (channel_mode_code << 2) | gf_bs_read_int(bs, 2);
-	switch (channel_mode_code) {
+	channel_mode = (channel_mode << 2) | gf_bs_read_int(bs, 2);
+	switch (channel_mode) {
 		case 12:                    // 3.0 0b1100
 			return AC4_CH_MODE_3_0;
 		case 13:                    // 5.0 0b1101
@@ -14585,40 +14780,41 @@ static Bool gf_ac4_get_channel_mode(GF_BitStream *bs,
 		case 14:                    // 5.1 0b1110
 			return AC4_CH_MODE_5_1;
 	}
-	channel_mode_code = (channel_mode_code << 3) | gf_bs_read_int(bs, 3);
-	switch (channel_mode_code) {
+	channel_mode = (channel_mode << 3) | gf_bs_read_int(bs, 3);
+	switch (channel_mode) {
 		case 120:                   // 7.0: 3/4/0   0b1111000
 			// Dolby AC-4 in MPEG-DASH for Broadcast Services Specification 2.5.3
 			if (presentation_version == 2) {
+				*immersive_audio_indicator_ims = 0;
 				return AC4_CH_MODE_STEREO; // signaling Dolby content in IMS
 			} else {
-				return AC4_CH_MODE_70_34;
+				return AC4_CH_MODE_7_0_34;
 			}
 		case 121:                   // 7.1: 3/4/0.1 0b1111001
 			if (presentation_version == 2) {
-				*dolby_atmos_indicator |= 1;
+				*immersive_audio_indicator_ims |= 1;
 				return AC4_CH_MODE_STEREO; // signaling Dolby Atmos content in IMS
 			} else {
-				return AC4_CH_MODE_71_34;
+				return AC4_CH_MODE_7_1_34;
 			}
 		case 122:                   // 7.0: 5/2/0   0b1111010
-			return AC4_CH_MODE_70_52;
+			return AC4_CH_MODE_7_0_52;
 		case 123:                   // 7.1: 5/2/0.1 0b1111011
-			return AC4_CH_MODE_71_52;
+			return AC4_CH_MODE_7_1_52;
 		case 124:                   // 7.0: 3/2/2   0b1111100
-			return AC4_CH_MODE_70_322;
+			return AC4_CH_MODE_7_0_322;
 		case 125:                   // 7.1: 3/2/2.1 0b1111101
-			return AC4_CH_MODE_71_322;
+			return AC4_CH_MODE_7_1_322;
 	}
-	channel_mode_code = (channel_mode_code << 1) | gf_bs_read_int(bs, 1);
-	switch (channel_mode_code) {
+	channel_mode = (channel_mode << 1) | gf_bs_read_int(bs, 1);
+	switch (channel_mode) {
 		case 252:                   // 7.0.4 0b11111100
 			return AC4_CH_MODE_7_0_4;
 		case 253:                   // 7.1.4 0b11111101
 			return AC4_CH_MODE_7_1_4;
 	}
-	channel_mode_code = (channel_mode_code << 1) | gf_bs_read_int(bs, 1);
-	switch (channel_mode_code) {
+	channel_mode = (channel_mode << 1) | gf_bs_read_int(bs, 1);
+	switch (channel_mode) {
 		case 508:                   // 9.0.4 0b111111100
 			return AC4_CH_MODE_9_0_4;
 		case 509:                   // 9.1.4 0b111111101
@@ -14635,7 +14831,7 @@ static Bool gf_ac4_get_channel_mode(GF_BitStream *bs,
 static Bool gf_ac4_dsi_sf_mutiplier(GF_BitStream *bs, GF_AC4SubStream* substream, u32 fs_index)
 {
 	if (fs_index == 1) {
-		// ETSI TS 103 190-2 V1.2.1 (2018-02) E.9.3
+		// ETSI TS 103 190-1 V1.4.1 (2025-07) Table 89 and table E.5d
 		if (gf_bs_read_int_log(bs, 1, "b_sf_multiplier")) {
 			// 96 kHz or 192 kHz
 			substream->dsi_sf_multiplier = gf_bs_read_int_log(bs, 1, "sf_multiplier") + 1;
@@ -14649,20 +14845,10 @@ static Bool gf_ac4_dsi_sf_mutiplier(GF_BitStream *bs, GF_AC4SubStream* substream
 
 static Bool gf_ac4_bitreate_indicator(GF_BitStream *bs, GF_AC4SubStream* substream)
 {
-	// ETSI TS 103 190-1 V1.3.1 (2018-02) 4.3.3.7.5
+	// ETSI TS 103 190-1 V1.4.1 (2025-07) Table 90
 	substream->substream_bitrate_indicator = gf_bs_read_int_log(bs, 3, "bitrate_indicator");
 	if ((substream->substream_bitrate_indicator & 0x1) == 1) {
 		substream->substream_bitrate_indicator = (substream->substream_bitrate_indicator << 2) +gf_bs_read_int(bs, 2);
-	}
-	return GF_TRUE;
-}
-
-static Bool gf_ac4_substream_index_info(GF_BitStream *bs, u32 b_substreams_present)
-{
-	if (b_substreams_present == 1) {
-		if (gf_bs_read_int_log(bs, 2, "substream_index") == 3) {
-			gf_ac4_variable_bits(bs, 2);
-		}
 	}
 	return GF_TRUE;
 }
@@ -14686,17 +14872,17 @@ static Bool gf_ac4_substream_info_chan(GF_BitStream *bs,
 									   u32 *speaker_index_mask,
 									   u32 frame_rate_factor,
 									   u8 b_substreams_present,
-									   u8 *dolby_atmos_indicator)
+									   u8 *immersive_audio_indicator_ims)
 {
 	u32 i, mask;
 	const u32 ch1[] = {AC4_CH_MODE_7_0_4, AC4_CH_MODE_7_1_4, AC4_CH_MODE_9_0_4, AC4_CH_MODE_9_1_4};
 	const u32 ch1_n = 4;
-	const u32 ch2[] = {AC4_CH_MODE_70_52, AC4_CH_MODE_71_52, AC4_CH_MODE_70_322, AC4_CH_MODE_71_322};
+	const u32 ch2[] = {AC4_CH_MODE_7_0_52, AC4_CH_MODE_7_1_52, AC4_CH_MODE_7_0_322, AC4_CH_MODE_7_1_322};
 	const u32 ch2_n = 4;
 
-	substream->ch_mode = gf_ac4_get_channel_mode(bs, presentation_version, dolby_atmos_indicator);
+	substream->ch_mode = gf_ac4_get_channel_mode(bs, substream, presentation_version, immersive_audio_indicator_ims);
 
-	// ETSI TS 103 190-2 V1.2.1 (2018-02) E.11.7
+	// ETSI TS 103 190-2 V1.3.1 (2025-07) E.10.3
 	// This bit mask shall indicate the presence of channels in the audio presentation.
 	mask = AC4_SPEAKER_GROUP_INDEX_MASK_BY_CH_MODE[substream->ch_mode];
 
@@ -14722,8 +14908,8 @@ static Bool gf_ac4_substream_info_chan(GF_BitStream *bs,
 				break;
 		}
 	}
-	// ETSI TS 103 190-2 V1.2.1 (2018-02) E.11.7
-	substream->dsi_substream_channel_mask = mask;
+	// ETSI TS 103 190-2 V1.3.1 (2025-07) E.11.2
+	substream->dsi_substream_channel_groups = mask;
 
 	// Only combine channel masks of substream groups that are part of the first/default presentation
 	if (default_presentation_flag) {
@@ -14741,147 +14927,150 @@ static Bool gf_ac4_substream_info_chan(GF_BitStream *bs,
 		gf_bs_read_int_log(bs, 1, "add_ch_base");
 	}
 	for (i = 0; i < frame_rate_factor; i++) {
-		gf_bs_read_int_log(bs, 1, "b_audio_ndot");
+		substream->b_audio_ndot = gf_bs_read_int_log(bs, 1, "b_audio_ndot");
 	}
 
-	gf_ac4_substream_index_info(bs, b_substreams_present);
-
-	return GF_TRUE;
-}
-
-static Bool gf_ac4_hsf_ext_substream_info(GF_BitStream *bs, u8 b_substreams_present)
-{
 	if (b_substreams_present == 1) {
-		if (gf_bs_read_int_log(bs, 2, "substream_index") == 3) {
-			gf_ac4_variable_bits(bs, 2);
-		}
+		substream->substream_index = gf_ac4_read_substream_index(bs);
 	}
+	substream->type = GF_AC4_SUBSTREAM_INFO_CHAN;
+
 	return GF_TRUE;
 }
 
-static Bool gf_ac4_oamd_substream_info(GF_BitStream *bs, u8 b_substreams_present)
+static Bool gf_ac4_hsf_ext_substream_info(GF_BitStream *bs, GF_AC4SubStream *substream, u8 b_substreams_present)
 {
-	gf_bs_read_int_log(bs, 1, "b_oamd_ndot");
+	substream->type = GF_AC4_HSF_EXT_SUBSTREAM_INFO;
 	if (b_substreams_present == 1) {
-		if (gf_bs_read_int_log(bs, 2, "substream_index") == 3) {
-			gf_ac4_variable_bits(bs, 2);
-		}
+		substream->substream_index = gf_ac4_read_substream_index(bs);
 	}
 	return GF_TRUE;
 }
 
-static u32 gf_ac4_obj_num_from_is_config(u32 isf_config)
+static Bool gf_ac4_oamd_substream_info(GF_BitStream *bs, GF_AC4SubStream *substream, u8 b_substreams_present)
 {
-	u32 obj_num = 0;
-	switch (isf_config){
-		case 0: obj_num = 4 ; break;
-		case 1: obj_num = 8 ; break;
-		case 2: obj_num = 10; break;
-		case 3: obj_num = 14; break;
-		case 4: obj_num = 15; break;
-		case 5: obj_num = 30; break;
-		default: obj_num = 0;
+	substream->type = GF_AC4_OAMD_SUBSTREAM_INFO;
+	substream->b_oamd_ndot = gf_bs_read_int_log(bs, 1, "b_oamd_ndot");
+	if (b_substreams_present == 1) {
+		substream->substream_index = gf_ac4_read_substream_index(bs);
 	}
-	return obj_num;
+	return GF_TRUE;
 }
 
-static u32 gf_ac4_bed_num_from_assign_code(u32 assign_code)
-{
-	u32 bed_num = 0;
-	switch (assign_code){
-		case 0: bed_num = 2 ; break;
-		case 1: bed_num = 3 ; break;
-		case 2: bed_num = 6 ; break;
-		case 3: bed_num = 8 ; break;
-		case 4: bed_num = 10; break;
-		case 5: bed_num = 8 ; break;
-		case 6: bed_num = 10; break;
-		case 7: bed_num = 12; break;
-		default: bed_num = 0;
+#define GF_AC4_CHECK_N_OBJS_ARRAY_SIZE(n) { \
+		if (substream->n_objs >= n) { \
+			GF_LOG(GF_LOG_ERROR, GF_LOG_CODING, ("[AC4] Number of objects exceeds maximum supported (%d)\n", n)); \
+			return GF_FALSE; \
+		} \
 	}
-	return bed_num;
-}
-
-static u32 gf_ac4_bed_num_from_non_std_mask(u32 non_std_mask)
-{
-	u32 bed_num = 0, idx;
-	// Table 85: nonstd_bed_channel_assignment AC-4 part-2 v1.2.1
-	for (idx = 0; idx < 17; idx ++) {
-		if ((non_std_mask >> idx) & 0x1){
-			bed_num ++;
-		}
-	}
-	return bed_num;
-}
-
-static u32 gf_ac4_bed_num_from_std_mask(u32 std_mask)
-{
-	u32 bed_num = 0, idx;
-	// Table 86 std_bed_channel_assignment_flag[] AC-4 part-2 v1.2.1
-	for (idx = 0; idx < 10; idx ++) {
-		if ((std_mask >> idx) & 0x1){
-			if ((idx == 1) || (idx == 2) || (idx == 9)) { bed_num ++;}
-			else { bed_num += 2; }
-		}
-	}
-	return bed_num;
-}
 
 static Bool gf_ac4_bed_dyn_obj_assignment(GF_BitStream *bs,
 										  GF_AC4SubStream* substream,
+										  GF_AC4BedChannelAssignment* bed_dyn_obj,
 										  u32 n_signals, // n_fullband_dmx_signals
 										  Bool is_upmix)
 {
-	u32 bed_ch_bits, n_bed_signals, b, isf_config, bed_chan_assign_code;
-	u32 nonstd_bed_channel_assignment_mask, bed_num, std_bed_channel_assignment_mask;
+	u32 bed_ch_bits, n_bed_signals, b, isf_config, i, j;
+
+	u32 BED_CHAN_ASSIGN_CODE_TO_NUM_OBJECTS[] = {2, 3, 5, 7, 9, 7, 9, 11};
+	u32 STD_BED_FLAG_TO_NUM_OBJECTS[] = {2, 1, 1, 2, 2, 2, 2, 2, 2, 1};
+	u32 ISF_CONFIG_TO_NUM_OBJECTS[] = {4, 8, 10, 14, 15, 30};
 
 	if (gf_bs_read_int_log(bs, 1, "b_dyn_objects_only") == 0) {
 		if (gf_bs_read_int_log(bs, 1, "b_isf")) {
 			isf_config = gf_bs_read_int_log(bs, 3, "isf_config");
 
-			// ETSI TS 103 190-2 V1.2.1 (2018-02) E.11.12 and Table E.8
+			if (isf_config >= GF_ARRAY_LENGTH(ISF_CONFIG_TO_NUM_OBJECTS)) {
+				GF_LOG(GF_LOG_ERROR, GF_LOG_CODING, ("[AC4] isf_config exceeds maximum supported (%d)\n", isf_config));
+				return GF_FALSE;
+			}
+
+			for (i = 0; i < ISF_CONFIG_TO_NUM_OBJECTS[isf_config]; i++) {
+				GF_AC4_CHECK_N_OBJS_ARRAY_SIZE(GF_AC4_MAX_NUM_OBJECTS);
+				substream->obj_types[substream->n_objs] = GF_AC4_OBJ_TYPE_ISF;
+				substream->b_lfes[substream->n_objs] = 0;
+				substream->b_ajoc_codeds[substream->n_objs] = 1;
+				substream->n_objs += 1;
+			}
+
+			// ETSI TS 103 190-2 V1.3.1 (2025-07) E.11.2
 			if (is_upmix) {
 				substream->b_substream_contains_ISF_objects |= 1; // obj_type[n_objs] = ISF;
-				if(n_signals > gf_ac4_obj_num_from_is_config(isf_config)) {
+				if(n_signals > substream->n_objs) {
 					substream->b_substream_contains_dynamic_objects |= 1; // b_ajoc_coded[n_objs] = 1;
 				}
 			}
 		} else {
-			if (gf_bs_read_int_log(bs, 1, "b_ch_assign_code")) {
-				bed_chan_assign_code = gf_bs_read_int_log(bs, 3, "bed_chan_assign_code");
+			bed_dyn_obj->b_ch_assign_code = gf_bs_read_int_log(bs, 1, "b_ch_assign_code");
+			if (bed_dyn_obj->b_ch_assign_code) {
+				bed_dyn_obj->bed_chan_assign_code = gf_bs_read_int_log(bs, 3, "bed_chan_assign_code");
 
-				// ETSI TS 103 190-2 V1.2.1 (2018-02) E.11.12 and Table E.8
+				for (i = 0; i < BED_CHAN_ASSIGN_CODE_TO_NUM_OBJECTS[bed_dyn_obj->bed_chan_assign_code]; i++) {
+					GF_AC4_CHECK_N_OBJS_ARRAY_SIZE(GF_AC4_MAX_NUM_OBJECTS);
+					substream->obj_types[substream->n_objs] = GF_AC4_OBJ_TYPE_BED;
+					substream->b_lfes[substream->n_objs] = 0;
+					substream->b_ajoc_codeds[substream->n_objs] = 1;
+					substream->n_objs += 1;
+				}
+
+				// ETSI TS 103 190-2 V1.3.1 (2025-07) E.11.2
 				if (is_upmix) {
 					substream->b_substream_contains_bed_objects |= 1; // obj_type[n_objs] = BED;
-					if (n_signals > gf_ac4_bed_num_from_assign_code(bed_chan_assign_code)) {
+					if (n_signals > substream->n_objs) {
 						substream->b_substream_contains_dynamic_objects |= 1; // b_ajoc_coded[n_objs] = 1;
 					}
 				}
 			} else {
-				if (gf_bs_read_int_log(bs, 1, "b_chan_assign_mask")) {
-					if (gf_bs_read_int_log(bs, 1, "b_nonstd_bed_channel_assignment")) {
-						nonstd_bed_channel_assignment_mask = gf_bs_read_int_log(bs, 17, "nonstd_bed_channel_assignment_mask");
+				bed_dyn_obj->b_channel_assignment_flags_present = gf_bs_read_int_log(bs, 1, "b_channel_assignment_flags_present");
+				if (bed_dyn_obj->b_channel_assignment_flags_present) {
+					bed_dyn_obj->b_nonstd_bed_channel_assignment_flags_present = gf_bs_read_int_log(bs, 1, "b_nonstd_bed_channel_assignment_flags_present");
+					if (bed_dyn_obj->b_nonstd_bed_channel_assignment_flags_present) {
+						bed_dyn_obj->nonstd_bed_channel_assignment_flag = gf_bs_read_int_log(bs, 17, "nonstd_bed_channel_assignment_flag");
 
-						// ETSI TS 103 190-2 V1.2.1 (2018-02) E.11.12 and Table E.8
+						for (i = 0; i < 17; i++) {
+							if ((bed_dyn_obj->nonstd_bed_channel_assignment_flag >> i) & 0x1) {
+								if (i != 3 && i != 16) {
+									GF_AC4_CHECK_N_OBJS_ARRAY_SIZE(GF_AC4_MAX_NUM_OBJECTS);
+									substream->obj_types[substream->n_objs] = GF_AC4_OBJ_TYPE_BED;
+									substream->b_lfes[substream->n_objs] = 0;
+									substream->b_ajoc_codeds[substream->n_objs] = 1;
+									substream->n_objs += 1;
+								}
+							}
+						}
+
+						// ETSI TS 103 190-2 V1.3.1 (2025-07) E.11.2
 						if (is_upmix) {
-							bed_num = gf_ac4_bed_num_from_non_std_mask(nonstd_bed_channel_assignment_mask);
-							if (bed_num > 0) {
+							if (substream->n_objs > 0) {
 								substream->b_substream_contains_bed_objects |= 1; // obj_type[n_objs] = BED;
 							}
-							if (n_signals > bed_num) {
+							if (n_signals > substream->n_objs) {
 								substream->b_substream_contains_dynamic_objects |= 1; // b_ajoc_coded[n_objs] = 1;
 							}
 						}
 					} else {
-						std_bed_channel_assignment_mask = gf_bs_read_int_log(bs, 10, "std_bed_channel_assignment_mask");
+						bed_dyn_obj->std_bed_channel_assignment_flag = gf_bs_read_int_log(bs, 10, "std_bed_channel_assignment_flag");
 
-						// ETSI TS 103 190-2 V1.2.1 (2018-02) E.11.12 and Table E.8
+						for (i = 0; i < 10; i++) {
+							if ((bed_dyn_obj->std_bed_channel_assignment_flag >> i) & 0x1) {
+								if (i != 2 && i != 9) {
+									for (j = 0; j < STD_BED_FLAG_TO_NUM_OBJECTS[i]; j++) {
+										GF_AC4_CHECK_N_OBJS_ARRAY_SIZE(GF_AC4_MAX_NUM_OBJECTS);
+										substream->obj_types[substream->n_objs] = GF_AC4_OBJ_TYPE_BED;
+										substream->b_lfes[substream->n_objs] = 0;
+										substream->b_ajoc_codeds[substream->n_objs] = 1;
+										substream->n_objs += 1;
+									}
+								}
+							}
+						}
+
+						// ETSI TS 103 190-2 V1.3.1 (2025-07) E.11.2
 						if (is_upmix) {
-							bed_num = gf_ac4_bed_num_from_std_mask(std_bed_channel_assignment_mask);
-							if (bed_num > 0) {
+							if (substream->n_objs > 0) {
 								substream->b_substream_contains_bed_objects |= 1; // obj_type[n_objs] = BED;
 							}
-							if (n_signals > bed_num) {
+							if (n_signals > substream->n_objs) {
 								substream->b_substream_contains_dynamic_objects |= 1; // b_ajoc_coded[n_objs] = 1;
 							}
 						}
@@ -14893,11 +15082,24 @@ static Bool gf_ac4_bed_dyn_obj_assignment(GF_BitStream *bs,
 					} else {
 						n_bed_signals = 1;
 					}
-					for (b = 0; b < n_bed_signals; b++) {
-						gf_bs_read_int_log(bs, 4, "nonstd_bed_channel_assignment");
-					}
+					bed_dyn_obj->nonstd_bed_channel_assignment_flag = 0;
 
-					// ETSI TS 103 190-2 V1.2.1 (2018-02) E.11.12 and Table E.8
+					for (b = 0; b < n_bed_signals; b++) {
+						u8 tmp = gf_bs_read_int_log(bs, 4, "nonstd_bed_channel_assignment");
+
+						bed_dyn_obj->nonstd_bed_channel_assignment_flag |= (1 << tmp);
+
+						if (tmp != 3) {
+							GF_AC4_CHECK_N_OBJS_ARRAY_SIZE(GF_AC4_MAX_NUM_OBJECTS);
+							substream->obj_types[substream->n_objs] = GF_AC4_OBJ_TYPE_BED;
+							substream->b_lfes[substream->n_objs] = 0;
+							substream->b_ajoc_codeds[substream->n_objs] = 1;
+							substream->n_objs += 1;
+						}
+					}
+					bed_dyn_obj->b_nonstd_bed_channel_assignment_flags_present = 1;
+
+					// ETSI TS 103 190-2 V1.3.1 (2025-07) E.11.2
 					if (is_upmix) {
 						substream->b_substream_contains_bed_objects |= 1; // obj_type[n_objs] = BED;
 						if (n_signals > n_bed_signals){
@@ -14908,7 +15110,7 @@ static Bool gf_ac4_bed_dyn_obj_assignment(GF_BitStream *bs,
 			}
 		}
 	} else {
-		// ETSI TS 103 190-2 V1.2.1 (2018-02) 6.3.2.10.3 the substream contains only dynamic objects
+		// ETSI TS 103 190-2 V1.3.1 (2025-07) 6.3.2.10.3 the substream contains only dynamic objects
 		if (is_upmix) {
 			substream->b_substream_contains_dynamic_objects |= 1;
 			substream->b_substream_contains_bed_objects |= 0;
@@ -14924,7 +15126,6 @@ static Bool gf_ac4_trim(GF_BitStream *bs)
 	u32 trim_balance_presence[9] = {0};
 	u32 i;
 
-	// ETSI TS 103 190-2 V1.2.1 (2018-02) 6.2.8.9
 	if (gf_bs_read_int_log(bs, 1, "b_trim_present")) {
 		gf_bs_read_int_log(bs, 2, "warp_mode");
 		gf_bs_read_int_log(bs, 2, "reserved");
@@ -15063,7 +15264,7 @@ static Bool gf_ac4_bed_render_info(GF_BitStream *bs)
 {
 	u8 b_tb_ch_present, b_tf_ch_present;
 
-	// ETSI TS 103 190-2 V1.2.1 (2018-02) 6.2.8.8
+	// ETSI TS 103 190-2 V1.3.1 (2025-07) 6.2.8.8
 	if (gf_bs_read_int_log(bs, 1, "b_bed_render_info")) {
 		if (gf_bs_read_int_log(bs, 1, "b_stereo_dmx_coeff")) {
 			gf_ac4_stereo_dmx_coeff(bs);
@@ -15111,6 +15312,19 @@ static Bool gf_ac4_bed_render_info(GF_BitStream *bs)
 	return GF_TRUE;
 }
 
+static Bool gf_ac4_headphone(GF_BitStream *bs)
+{
+	u8 hp_operation_mode;
+
+	if (gf_bs_read_int_log(bs, 1, "b_headphone")) {
+		hp_operation_mode = gf_bs_read_int_log(bs, 3, "hp_operation_mode");
+		if ((hp_operation_mode == 0b001) || (hp_operation_mode == 0b010)) {
+			gf_bs_read_int_log(bs, 1, "b_head_track_disable_all");
+		}
+	}
+	return GF_TRUE;
+}
+
 static Bool gf_ac4_oamd_common_data(GF_BitStream *bs)
 {
 	u32 add_data_bytes, bits_used = 0;
@@ -15129,13 +15343,267 @@ static Bool gf_ac4_oamd_common_data(GF_BitStream *bs)
 		pos = gf_bs_get_bit_offset(bs);
 
 		gf_ac4_trim(bs);
-		gf_ac4_bed_render_info(bs);
-
 		bits_used = (u32) (gf_bs_get_bit_offset(bs) - pos);
+
+		if (bits_used < add_data_bytes * 8) {
+			gf_ac4_bed_render_info(bs);
+		}
+		bits_used = (u32) (gf_bs_get_bit_offset(bs) - pos);
+
+
+		if (bits_used < add_data_bytes * 8) {
+			gf_ac4_headphone(bs);
+		}
+		bits_used = (u32) (gf_bs_get_bit_offset(bs) - pos);
+
 		u32 bits_to_read = MIN( (u32)(8*gf_bs_available(bs)), (u32)(add_data_bytes * 8 - bits_used));
 		gf_bs_read_int(bs, MIN(32, bits_to_read));
 	}
 	return GF_TRUE;
+}
+
+static u32 gf_ac4_convert_mask_to_ch(u32 mask) {
+	u32 n = 0;
+	mask &= (INT_MAX ^ 0x8UL);
+	while (mask > 0) {
+		if (mask & 0x1) {
+			n++;
+		}
+		mask = mask >> 1;
+	}
+	return n;
+}
+
+static u32 gf_ac4_get_obj_channel_mask(GF_AC4SubStream *substream)
+{
+    u32 channel_mask = 0; // bit 0-16:  L R C LFE Ls Rs Lb Rb Tfl Tfr Tsl Tsr Tbl Tbr Lw Rw LFE2
+	u32 nonstd_mask, std_mask;
+	GF_AC4BedChannelAssignment* assignment = NULL;
+
+	if (substream->b_ajoc) {
+		assignment = &substream->u_bed_dyn_obj;
+	} else {
+		assignment = &substream->bed_obj;
+	}
+
+    // Convert bed_chan_assign_code to channel mask (AC-4 Table 62)
+    if (assignment->b_ch_assign_code) {
+        switch (assignment->bed_chan_assign_code) {
+            case 0: // 2.0 (L, R)
+            {
+                channel_mask |= (1ULL << 0);  // bit 0: L
+                channel_mask |= (1ULL << 1);  // bit 1: R
+                break;
+            }
+            case 1: // 3.0 (L, C, R)
+            {
+                channel_mask |= (1ULL << 0);  // bit 0: L
+                channel_mask |= (1ULL << 1);  // bit 1: R
+                channel_mask |= (1ULL << 2);  // bit 2: C
+                break;
+            }
+            case 2: // 5.0.0 (L, R, C, Ls, Rs) || 5.1.0 (L, R, C, LFE, Ls, Rs)
+            {
+                if (substream->b_ajoc) {
+                    channel_mask |= (1ULL << 0);  // bit 0: L
+                    channel_mask |= (1ULL << 1);  // bit 1: R
+                    channel_mask |= (1ULL << 2);  // bit 2: C
+                    channel_mask |= (1ULL << 4);  // bit 4: Ls
+                    channel_mask |= (1ULL << 5);  // bit 5: Rs
+                } else {
+                    channel_mask |= (1ULL << 0);  // bit 0: L
+                    channel_mask |= (1ULL << 1);  // bit 1: R
+                    channel_mask |= (1ULL << 2);  // bit 2: C
+                    channel_mask |= (1ULL << 3);  // bit 3: LFE
+                    channel_mask |= (1ULL << 4);  // bit 4: Ls
+                    channel_mask |= (1ULL << 5);  // bit 5: Rs
+                }
+                break;
+            }
+            case 3: // 5.0.2 (L, R, C, Ls, Rs, Tsl, Tsr) || 5.1.2 (L, R, C, LFE, Ls, Rs, Tsl, Tsr)
+            {
+                if (substream->b_ajoc) {
+                    channel_mask |= (1ULL << 0);  // bit 0: L
+                    channel_mask |= (1ULL << 1);  // bit 1: R
+                    channel_mask |= (1ULL << 2);  // bit 2: C
+                    channel_mask |= (1ULL << 4);  // bit 4: Ls
+                    channel_mask |= (1ULL << 5);  // bit 5: Rs
+                    channel_mask |= (1ULL << 10); // bit 10: Tsl
+                    channel_mask |= (1ULL << 11); // bit 11: Tsr
+                } else {
+                    channel_mask |= (1ULL << 0);  // bit 0: L
+                    channel_mask |= (1ULL << 1);  // bit 1: R
+                    channel_mask |= (1ULL << 2);  // bit 2: C
+                    channel_mask |= (1ULL << 3);  // bit 3: LFE
+                    channel_mask |= (1ULL << 4);  // bit 4: Ls
+                    channel_mask |= (1ULL << 5);  // bit 5: Rs
+                    channel_mask |= (1ULL << 10); // bit 10: Tsl
+                    channel_mask |= (1ULL << 11); // bit 11: Tsr
+                }
+                break;
+            }
+            case 4:
+            {
+                // 5.0.4 (L, R, C, Ls, Rs, Tfl, Tfr, Tbl, Tbr ) || 5.1.4 (L, R, C, LFE, Ls, Rs, Tfl, Tfr, Tbl, Tbr )
+                if (substream->b_ajoc) {
+                    channel_mask |= (1ULL << 0);  // bit 0: L
+                    channel_mask |= (1ULL << 1);  // bit 1: R
+                    channel_mask |= (1ULL << 2);  // bit 2: C
+                    channel_mask |= (1ULL << 4);  // bit 4: Ls
+                    channel_mask |= (1ULL << 5);  // bit 5: Rs
+                    channel_mask |= (1ULL << 8);  // bit 8: Tfl
+                    channel_mask |= (1ULL << 9);  // bit 9: Tfr
+                    channel_mask |= (1ULL << 12); // bit 12: Tbl
+                    channel_mask |= (1ULL << 13); // bit 13: Tbr
+                } else {
+                    channel_mask |= (1ULL << 0);  // bit 0: L
+                    channel_mask |= (1ULL << 1);  // bit 1: R
+                    channel_mask |= (1ULL << 2);  // bit 2: C
+                    channel_mask |= (1ULL << 3);  // bit 3: LFE
+                    channel_mask |= (1ULL << 4);  // bit 4: Ls
+                    channel_mask |= (1ULL << 5);  // bit 5: Rs
+                    channel_mask |= (1ULL << 8);  // bit 8: Tfl
+                    channel_mask |= (1ULL << 9);  // bit 9: Tfr
+                    channel_mask |= (1ULL << 12); // bit 12: Tbl
+                    channel_mask |= (1ULL << 13); // bit 13: Tbr
+                }
+                break;
+            }
+            case 5:
+            {
+                // 7.0.0 (L,C,R,Ls,Rs,Lb,Rb) || 7.1.0 (L,C,R,LFE,Ls,Rs,Lb,Rb)
+                if (substream->b_ajoc) {
+                    channel_mask |= (1ULL << 0);  // bit 0: L
+                    channel_mask |= (1ULL << 1);  // bit 1: R
+                    channel_mask |= (1ULL << 2);  // bit 2: C
+                    channel_mask |= (1ULL << 4);  // bit 4: Ls
+                    channel_mask |= (1ULL << 5);  // bit 5: Rs
+                    channel_mask |= (1ULL << 6);  // bit 6: Lb
+                    channel_mask |= (1ULL << 7);  // bit 7: Rb
+                } else {
+                    channel_mask |= (1ULL << 0);  // bit 0: L
+                    channel_mask |= (1ULL << 1);  // bit 1: R
+                    channel_mask |= (1ULL << 2);  // bit 2: C
+                    channel_mask |= (1ULL << 3);  // bit 3: LFE
+                    channel_mask |= (1ULL << 4);  // bit 4: Ls
+                    channel_mask |= (1ULL << 5);  // bit 5: Rs
+                    channel_mask |= (1ULL << 6);  // bit 6: Lb
+                    channel_mask |= (1ULL << 7);  // bit 7: Rb
+                }
+                break;
+            }
+            case 6:
+            {
+                // 7.0.2 (L,C,R,Ls,Rs,Lb,Rb,Tsl,Tsr) || 7.1.2 (L,C,R,LFE,Ls,Rs,Lb,Rb,Tsl,Tsr)
+                if (substream->b_ajoc) {
+                    channel_mask |= (1ULL << 0);  // bit 0: L
+                    channel_mask |= (1ULL << 1);  // bit 1: R
+                    channel_mask |= (1ULL << 2);  // bit 2: C
+                    channel_mask |= (1ULL << 4);  // bit 4: Ls
+                    channel_mask |= (1ULL << 5);  // bit 5: Rs
+                    channel_mask |= (1ULL << 6);  // bit 6: Lb
+                    channel_mask |= (1ULL << 7);  // bit 7: Rb
+                    channel_mask |= (1ULL << 10); // bit 10: Tsl
+                    channel_mask |= (1ULL << 11); // bit 11: Tsr
+                } else {
+                    channel_mask |= (1ULL << 0);  // bit 0: L
+                    channel_mask |= (1ULL << 1);  // bit 1: R
+                    channel_mask |= (1ULL << 2);  // bit 2: C
+                    channel_mask |= (1ULL << 3);  // bit 3: LFE
+                    channel_mask |= (1ULL << 4);  // bit 4: Ls
+                    channel_mask |= (1ULL << 5);  // bit 5: Rs
+                    channel_mask |= (1ULL << 6);  // bit 6: Lb
+                    channel_mask |= (1ULL << 7);  // bit 7: Rb
+                    channel_mask |= (1ULL << 10); // bit 10: Tsl
+                    channel_mask |= (1ULL << 11); // bit 11: Tsr
+                }
+                break;
+            }
+            case 7:
+            {
+                // 7.0.4 (L,C,R,Ls,Rs,Lb,Rb,Tfl,Tfr,Tbl,Tbr) || 7.1.4 (L,C,R,LFE,Ls,Rs,Lb,Rb,Tfl,Tfr,Tbl,Tbr)
+                if (substream->b_ajoc) {
+                    channel_mask |= (1ULL << 0);  // bit 0: L
+                    channel_mask |= (1ULL << 1);  // bit 1: R
+                    channel_mask |= (1ULL << 2);  // bit 2: C
+                    channel_mask |= (1ULL << 4);  // bit 4: Ls
+                    channel_mask |= (1ULL << 5);  // bit 5: Rs
+                    channel_mask |= (1ULL << 6);  // bit 6: Lb
+                    channel_mask |= (1ULL << 7);  // bit 7: Rb
+                    channel_mask |= (1ULL << 8);  // bit 8: Tfl
+                    channel_mask |= (1ULL << 9);  // bit 9: Tfr
+                    channel_mask |= (1ULL << 12); // bit 12: Tbl
+                    channel_mask |= (1ULL << 13); // bit 13: Tbr
+                } else {
+                    channel_mask |= (1ULL << 0);  // bit 0: L
+                    channel_mask |= (1ULL << 1);  // bit 1: R
+                    channel_mask |= (1ULL << 2);  // bit 2: C
+                    channel_mask |= (1ULL << 3);  // bit 3: LFE
+                    channel_mask |= (1ULL << 4);  // bit 4: Ls
+                    channel_mask |= (1ULL << 5);  // bit 5: Rs
+                    channel_mask |= (1ULL << 6);  // bit 6: Lb
+                    channel_mask |= (1ULL << 7);  // bit 7: Rb
+                    channel_mask |= (1ULL << 8);  // bit 8: Tfl
+                    channel_mask |= (1ULL << 9);  // bit 9: Tfr
+                    channel_mask |= (1ULL << 12); // bit 12: Tbl
+                    channel_mask |= (1ULL << 13); // bit 13: Tbr
+                }
+                break;
+            }
+            default:
+                channel_mask = 0;
+                break;
+        }
+    }
+
+    // Convert bed_channel_assignment_flag to channel mask (AC-4 Table 64)
+    if (assignment->b_nonstd_bed_channel_assignment_flags_present) {
+        nonstd_mask = assignment->nonstd_bed_channel_assignment_flag;
+        if (nonstd_mask & (1u << 16)) channel_mask |= (1ULL << 0);   // L
+        if (nonstd_mask & (1u << 15)) channel_mask |= (1ULL << 1);   // R
+        if (nonstd_mask & (1u << 14)) channel_mask |= (1ULL << 2);   // C
+        if (nonstd_mask & (1u << 13)) channel_mask |= (1ULL << 3);  // LFE
+        if (nonstd_mask & (1u << 12)) channel_mask |= (1ULL << 4);   // Ls
+        if (nonstd_mask & (1u << 11)) channel_mask |= (1ULL << 5);   // Rs
+        if (nonstd_mask & (1u << 10)) channel_mask |= (1ULL << 6);   // Lb
+        if (nonstd_mask & (1u <<  9)) channel_mask |= (1ULL << 7);   // Rb
+        if (nonstd_mask & (1u <<  8)) channel_mask |= (1ULL << 8);   // Tfl
+        if (nonstd_mask & (1u <<  7)) channel_mask |= (1ULL << 9);   // Tfr
+        if (nonstd_mask & (1u <<  6)) channel_mask |= (1ULL << 10);  // Tsl
+        if (nonstd_mask & (1u <<  5)) channel_mask |= (1ULL << 11);  // Tsr
+        if (nonstd_mask & (1u <<  4)) channel_mask |= (1ULL << 12);   // Tbl
+        if (nonstd_mask & (1u <<  3)) channel_mask |= (1ULL << 13);  // Tbr
+        if (nonstd_mask & (1u <<  2)) channel_mask |= (1ULL << 14);  // Lw
+        if (nonstd_mask & (1u <<  1)) channel_mask |= (1ULL << 15);  // Rw
+        if (nonstd_mask & (1u <<  0)) channel_mask |= (1ULL << 16);  // LFE2
+    }
+
+    // Convert std_bed_channel_assignment_flag to channel mask (AC-4 Table 65)
+    else if (assignment->b_channel_assignment_flags_present) {
+        std_mask = assignment->std_bed_channel_assignment_flag;
+        if (std_mask & (1u << 9)) channel_mask |= (1ULL << 0);   // L
+        if (std_mask & (1u << 9)) channel_mask |= (1ULL << 1);   // R
+        if (std_mask & (1u << 8)) channel_mask |= (1ULL << 2);   // C
+        if (std_mask & (1u << 7)) channel_mask |= (1ULL << 3);  // LFE
+        if (std_mask & (1u << 6)) channel_mask |= (1ULL << 4);   // Ls
+        if (std_mask & (1u << 6)) channel_mask |= (1ULL << 5);   // Rs
+        if (std_mask & (1u << 5)) channel_mask |= (1ULL << 6);   // Lb
+        if (std_mask & (1u << 5)) channel_mask |= (1ULL << 7);   // Rb
+        if (std_mask & (1u << 4)) channel_mask |= (1ULL << 8);   // Tfl
+        if (std_mask & (1u << 4)) channel_mask |= (1ULL << 9);   // Tfr
+        if (std_mask & (1u << 3)) channel_mask |= (1ULL << 10);  // Tsl
+        if (std_mask & (1u << 3)) channel_mask |= (1ULL << 11);  // Tsr
+        if (std_mask & (1u << 2)) channel_mask |= (1ULL << 12);   // Tbl
+        if (std_mask & (1u << 2)) channel_mask |= (1ULL << 13);  // Tbr
+        if (std_mask & (1u << 1)) channel_mask |= (1ULL << 14);  // Lw
+        if (std_mask & (1u << 1)) channel_mask |= (1ULL << 15);  // Rw
+        if (std_mask & (1u << 0)) channel_mask |= (1ULL << 16);  // LFE2
+    }
+    // nonstd_bed_channel_assignment (AC-4 Table 66): bit n is the speaker index n, LFE (3) is not applicable
+    else if (substream->b_ajoc && !assignment->b_ch_assign_code) {
+        channel_mask |= assignment->nonstd_bed_channel_assignment_flag & ~0x8u;
+    }
+    return channel_mask;
 }
 
 static Bool gf_ac4_substream_info_ajoc(GF_BitStream *bs,
@@ -15147,6 +15615,7 @@ static Bool gf_ac4_substream_info_ajoc(GF_BitStream *bs,
 									   u8 b_substreams_present)
 {
 	u32 i, n_fullband_dmx_signals, n_fullband_upmix_signals;
+	u32 obj_chan_mask;
 
 	substream->b_lfe = gf_bs_read_int_log(bs, 1, "b_lfe");
 	substream->b_static_dmx = gf_bs_read_int_log(bs, 1, "b_static_dmx");
@@ -15157,11 +15626,11 @@ static Bool gf_ac4_substream_info_ajoc(GF_BitStream *bs,
 			*channel_count += 5;
 		}
 	} else {
-		// ETSI TS 103 190-2 V1.2.1 (2018-02) E.11.10 n_dmx_objects_minus1 = n_fullband_dmx_signals_minus1
+		// ETSI TS 103 190-2 V1.3.1 (2025-07) E.11.2 n_dmx_objects_minus1 = n_fullband_dmx_signals_minus1
 		substream->n_dmx_objects_minus1 = gf_bs_read_int_log(bs, 4, "n_fullband_dmx_signals_minus1");
 		n_fullband_dmx_signals = substream->n_dmx_objects_minus1 + 1;
 
-		gf_ac4_bed_dyn_obj_assignment(bs, substream, n_fullband_dmx_signals, GF_FALSE);
+		gf_ac4_bed_dyn_obj_assignment(bs, substream, &(substream->d_bed_dyn_obj), n_fullband_dmx_signals, GF_FALSE);
 
 		// n_dmx_objects_minus1 shall contain the number of downmix objects of an A-JOC coded substream
 		if (default_presentation_flag) {
@@ -15180,7 +15649,11 @@ static Bool gf_ac4_substream_info_ajoc(GF_BitStream *bs,
 	substream->n_umx_objects_minus1 = n_fullband_upmix_signals - 1;
 
 	// substream is A-JOC coded
-	gf_ac4_bed_dyn_obj_assignment(bs, substream, n_fullband_upmix_signals, GF_TRUE);
+	gf_ac4_bed_dyn_obj_assignment(bs, substream, &(substream->u_bed_dyn_obj), n_fullband_upmix_signals, GF_TRUE);
+
+	// calculate the number of objects that cannot have their channel masks converted
+	obj_chan_mask = gf_ac4_get_obj_channel_mask(substream);
+	substream->other_objs = n_fullband_upmix_signals - gf_ac4_convert_mask_to_ch(obj_chan_mask);
 
 	if (fs_index == 1) {
 		if (gf_bs_read_int_log(bs, 1, "b_sf_multiplier")) {
@@ -15194,13 +15667,38 @@ static Bool gf_ac4_substream_info_ajoc(GF_BitStream *bs,
 	}
 
 	for (i = 0; i < frame_rate_factor; i++) {
-		gf_bs_read_int_log(bs, 1, "b_audio_ndot");
+		substream->b_audio_ndot = gf_bs_read_int_log(bs, 1, "b_audio_ndot");
 	}
 
-	gf_ac4_substream_index_info(bs, b_substreams_present);
+	if (b_substreams_present == 1) {
+		substream->substream_index = gf_ac4_read_substream_index(bs);
+	}
+	substream->type = GF_AC4_SUBSTREAM_INFO_AJOC;
 
-	// sus_ver = 1;
+	substream->sus_ver = 1;
+
+	// calculate the ch_mode for obj should be in audio_data_ajoc() but we will skip the audio_data parsing
+	// ETSI TS 103 190-2 V1.3.1 (2025-07) 6.2.3.4
+	substream->ch_mode = substream->b_lfe ? AC4_CH_MODE_5_1 : AC4_CH_MODE_5_0;
+
 	return GF_TRUE;
+}
+
+static u32 gf_ac4_objs_to_channel_mode(u32 n_objects)
+{
+	switch (n_objects) {
+		case 1:
+			return AC4_CH_MODE_MONO;
+		case 2:
+			return AC4_CH_MODE_STEREO;
+		case 3:
+			return AC4_CH_MODE_3_0;
+		case 5:
+			return AC4_CH_MODE_5_0;
+		default:
+			break;
+	}
+	return 0;
 }
 
 static Bool gf_ac4_substream_info_obj(GF_BitStream *bs,
@@ -15211,18 +15709,43 @@ static Bool gf_ac4_substream_info_obj(GF_BitStream *bs,
 									  u32 frame_rate_factor,
 									  u8 b_substreams_present)
 {
-	u32 i, n_objects_code, res_bytes;
+	u32 i, res_bytes, j;
+	u32 n_signals, isf_config;
+	u32 N_OBJECTS_CODE_TO_NUM_OBJECTS[] = {0, 1, 2, 3, 5, 7};
+	u32 BED_CHAN_ASSIGN_CODE_TO_NUM_OBJECTS[] = {2, 3, 6, 8, 10, 8, 10, 12};
+	u32 STD_BED_FLAG_TO_NUM_OBJECTS[] = {2, 1, 1, 2, 2, 2, 2, 2, 2, 1};
+	u32 ISF_CONFIG_TO_NUM_OBJECTS[] = {4, 8, 10, 14, 15, 30};
 
-	n_objects_code = gf_bs_read_int_log(bs, 3, "n_objects_code");
+	substream->n_objects_code = gf_bs_read_int_log(bs, 3, "n_objects_code");
 
-	// ETSI TS 103 190-2 V1.2.1 (2018-02) Table 82
+	// ETSI TS 103 190-2 V1.3.1 (2025-07) Table 60
+	if (substream->n_objects_code == 0) {
+		n_signals = 0;
+	} else if (substream->n_objects_code == 1) {
+		n_signals = 1;
+	} else if (substream->n_objects_code == 2) {
+		n_signals = 2;
+	} else if (substream->n_objects_code == 3) {
+		n_signals = 3;
+	} else if (substream->n_objects_code == 4) {
+		n_signals = 5;
+	} else {
+		n_signals = 0;
+	}
+
+	// calculate the ch_mode for obj should be in audio_data_objs() but we will skip the audio_data parsing
+	// ETSI TS 103 190-2 V1.3.1 (2025-07) 6.2.3.2
+	substream->ch_mode = gf_ac4_objs_to_channel_mode(n_signals);
+
+	// ETSI TS 103 190-2 V1.3.1 (2025-07) Table 60
+	// use the default presentation as the default for channel count
 	if (default_presentation_flag) {
-		switch(n_objects_code) {
+		switch(substream->n_objects_code) {
 			case 0:
 			case 1:
 			case 2:
 			case 3:
-				*channel_count += n_objects_code;
+				*channel_count += substream->n_objects_code;
 				break;
 			case 4:
 				*channel_count += 5;
@@ -15234,37 +15757,143 @@ static Bool gf_ac4_substream_info_obj(GF_BitStream *bs,
 
 	if (gf_bs_read_int_log(bs, 1, "b_dynamic_objects")) {
 		substream->b_lfe = gf_bs_read_int_log(bs, 1, "b_lfe");
+		n_signals += substream->b_lfe;
 
-		// ETSI TS 103 190-2 V1.2.1 (2018-02) E.11.12
-		substream->b_substream_contains_dynamic_objects = 1;
+		if (substream->n_objects_code >= GF_ARRAY_LENGTH(N_OBJECTS_CODE_TO_NUM_OBJECTS)) {
+			GF_LOG(GF_LOG_ERROR, GF_LOG_CODING, ("[AC4] n_objects_code exceeds maximum supported (%d)\n", substream->n_objects_code));
+			return GF_FALSE;
+		}
 
-		// ETSI TS 103 190-2 V1.2.1 (2018-02) 6.3.2.10.4
+		for (i = 0; i < N_OBJECTS_CODE_TO_NUM_OBJECTS[substream->n_objects_code]; i++) {
+			GF_AC4_CHECK_N_OBJS_ARRAY_SIZE(GF_AC4_MAX_NUM_OBJECTS);
+			if (substream->b_lfe && i == 0) {
+				substream->obj_types[substream->n_objs] = GF_AC4_OBJ_TYPE_BED;
+				substream->b_lfes[substream->n_objs] = 1;
+			} else {
+				substream->obj_types[substream->n_objs] = GF_AC4_OBJ_TYPE_DYN;
+				substream->b_lfes[substream->n_objs] = 0;
+			}
+			substream->b_ajoc_codeds[substream->n_objs] = 0;
+			substream->n_objs += 1;
+		}
+
+		// ETSI TS 103 190-2 V1.3.1 (2025-07) E.11.2
+		substream->b_substream_contains_dynamic_objects |= 1;
+
+		// ETSI TS 103 190-2 V1.3.1 (2025-07) 6.3.2.10.4
 		if (default_presentation_flag && substream->b_lfe) {
 			*channel_count += 1;
+		}
+
+		if (substream->n_objects_code != 0 || !substream->b_lfe) {
+			substream->other_objs = 1;
 		}
 	} else {
 		if (gf_bs_read_int_log(bs, 1, "b_bed_objects")) {
 			if (gf_bs_read_int_log(bs, 1, "b_bed_start")) {
-				if (gf_bs_read_int_log(bs, 1, "b_ch_assign_code")) {
-					gf_bs_read_int_log(bs, 3, "bed_chan_assign_code");
+				substream->bed_obj.b_ch_assign_code = gf_bs_read_int_log(bs, 1, "b_ch_assign_code");
+				if (substream->bed_obj.b_ch_assign_code) {
+					substream->bed_obj.bed_chan_assign_code = gf_bs_read_int_log(bs, 3, "bed_chan_assign_code");
+
+					for (i = 0; i < BED_CHAN_ASSIGN_CODE_TO_NUM_OBJECTS[substream->bed_obj.bed_chan_assign_code]; i++) {
+						GF_AC4_CHECK_N_OBJS_ARRAY_SIZE(GF_AC4_MAX_NUM_OBJECTS);
+						substream->obj_types[substream->n_objs] = GF_AC4_OBJ_TYPE_BED;
+						if (i == 3) {
+							substream->b_lfes[substream->n_objs] = 1;
+						} else {
+							substream->b_lfes[substream->n_objs] = 0;
+						}
+						substream->b_ajoc_codeds[substream->n_objs] = 0;
+						substream->n_objs += 1;
+					}
+
+					if (n_signals > BED_CHAN_ASSIGN_CODE_TO_NUM_OBJECTS[substream->bed_obj.bed_chan_assign_code]) {
+                        substream->b_substream_contains_dynamic_objects |= 1;
+                    }
 				} else {
-					if (gf_bs_read_int_log(bs, 1, "b_nonstd_bed_channel_assignment")) {
-						gf_bs_read_int_log(bs, 17, "nonstd_bed_channel_assignment_mask");
+					substream->bed_obj.b_nonstd_bed_channel_assignment_flags_present = gf_bs_read_int_log(bs, 1, "b_nonstd_bed_channel_assignment_flags_present");
+					if (substream->bed_obj.b_nonstd_bed_channel_assignment_flags_present) {
+						substream->bed_obj.nonstd_bed_channel_assignment_flag = gf_bs_read_int_log(bs, 17, "nonstd_bed_channel_assignment_flag");
+
+						// Table 85: nonstd_bed_channel_assignment AC-4 part-2 v1.2.1
+						for (i = 0; i < 17; i ++) {
+							if ((substream->bed_obj.nonstd_bed_channel_assignment_flag >> i) & 0x1) {
+								GF_AC4_CHECK_N_OBJS_ARRAY_SIZE(GF_AC4_MAX_NUM_OBJECTS);
+								substream->obj_types[substream->n_objs] = GF_AC4_OBJ_TYPE_BED;
+								if (i == 3 || i == 16) {
+									substream->b_lfes[substream->n_objs] = 1;
+								} else {
+									substream->b_lfes[substream->n_objs] = 0;
+								}
+								substream->b_ajoc_codeds[substream->n_objs] = 0;
+								substream->n_objs += 1;
+							}
+						}
+
+						if (substream->n_objs > 0) {
+							substream->b_substream_contains_bed_objects |= 1;
+						}
+						if (n_signals > substream->n_objs) {
+							substream->b_substream_contains_dynamic_objects |= 1;
+						}
 					} else {
-						gf_bs_read_int_log(bs, 10, "std_bed_channel_assignment_mask");
+						// no such flag in the obj syntax, set it to select AC-4 Table 65 in gf_ac4_get_obj_channel_mask
+						substream->bed_obj.b_channel_assignment_flags_present = 1;
+						substream->bed_obj.std_bed_channel_assignment_flag = gf_bs_read_int_log(bs, 10, "std_bed_channel_assignment_flag");
+
+						// Table 86 std_bed_channel_assignment_flag[] AC-4 part-2 v1.2.1
+						for (i = 0; i < 10; i++) {
+							if ((substream->bed_obj.std_bed_channel_assignment_flag >> i) & 0x1){
+								for (j = 0; j < STD_BED_FLAG_TO_NUM_OBJECTS[i]; j++) {
+									GF_AC4_CHECK_N_OBJS_ARRAY_SIZE(GF_AC4_MAX_NUM_OBJECTS);
+									substream->obj_types[substream->n_objs] = GF_AC4_OBJ_TYPE_BED;
+									if (i == 2 || i == 9) {
+										substream->b_lfes[substream->n_objs] = 1;
+									} else {
+										substream->b_lfes[substream->n_objs] = 0;
+									}
+									substream->b_ajoc_codeds[substream->n_objs] = 0;
+									substream->n_objs += 1;
+								}
+							}
+						}
+
+						if (substream->n_objs > 0) {
+							substream->b_substream_contains_bed_objects |= 1;
+						}
+						if (n_signals > substream->n_objs) {
+							substream->b_substream_contains_dynamic_objects |= 1;
+						}
 					}
 				}
 			}
 
-			// ETSI TS 103 190-2 V1.2.1 (2018-02) E.11.12
+			// ETSI TS 103 190-2 V1.3.1 (2025-07) E.11.2
 			substream->b_substream_contains_bed_objects = 1;
 		} else {
 			if (gf_bs_read_int_log(bs, 1, "b_isf")) {
 				if (gf_bs_read_int_log(bs, 1, "b_isf_start")) {
-					gf_bs_read_int_log(bs, 3, "isf_config");
+					isf_config = gf_bs_read_int_log(bs, 3, "isf_config");
+
+					if (isf_config >= GF_ARRAY_LENGTH(ISF_CONFIG_TO_NUM_OBJECTS)) {
+						GF_LOG(GF_LOG_ERROR, GF_LOG_CODING, ("[AC4] isf_config exceeds maximum supported (%d)\n", isf_config));
+						return GF_FALSE;
+					}
+
+					for (i = 0; i < ISF_CONFIG_TO_NUM_OBJECTS[isf_config]; i++) {
+						GF_AC4_CHECK_N_OBJS_ARRAY_SIZE(GF_AC4_MAX_NUM_OBJECTS);
+						substream->obj_types[substream->n_objs] = GF_AC4_OBJ_TYPE_ISF;
+						substream->b_lfes[substream->n_objs] = 0;
+						substream->b_ajoc_codeds[substream->n_objs] = 0;
+						substream->n_objs += 1;
+					}
+
+					if (n_signals > substream->n_objs) {
+						substream->b_substream_contains_dynamic_objects |= 1;
+					}
 				}
 
-				// ETSI TS 103 190-2 V1.2.1 (2018-02) E.11.12
+				// ETSI TS 103 190-2 V1.3.1 (2025-07) E.11.2
 				substream->b_substream_contains_ISF_objects = 1;
 			} else {
 				res_bytes = gf_bs_read_int_log(bs, 4, "res_bytes");
@@ -15272,6 +15901,7 @@ static Bool gf_ac4_substream_info_obj(GF_BitStream *bs,
 					gf_bs_read_int_log(bs, 8, "reserved_data");
 				}
 			}
+			substream->other_objs = 1;
 		}
 	}
 
@@ -15283,10 +15913,15 @@ static Bool gf_ac4_substream_info_obj(GF_BitStream *bs,
 	}
 
 	for (i = 0; i < frame_rate_factor; i++) {
-		gf_bs_read_int_log(bs, 1, "b_audio_ndot");
+		substream->b_audio_ndot = gf_bs_read_int_log(bs, 1, "b_audio_ndot");
 	}
 
-	gf_ac4_substream_index_info(bs, b_substreams_present);
+	if (b_substreams_present == 1) {
+		substream->substream_index = gf_ac4_read_substream_index(bs);
+	}
+	substream->type = GF_AC4_SUBSTREAM_INFO_OBJ;
+
+	substream->sus_ver = 1;
 
 	return GF_TRUE;
 }
@@ -15342,13 +15977,16 @@ static Bool gf_ac4_substream_group_info(GF_BitStream *bs,
 	ginfo->b_channel_coded = gf_bs_read_int_log(bs, 1, "b_channel_coded");
 	if (ginfo->b_channel_coded) {
 		for (i = 0; i < ginfo->n_lf_substreams; i++) {
+			GF_SAFEALLOC(substream, GF_AC4SubStream);
+			if (!substream) return GF_FALSE;
+
 			if (bitstream_version == 1) {
-				// bitstream_version 1 is not supported.
+				// actually bitstream_version <=1 is deprecated
+				substream->sus_ver = gf_bs_read_int_log(bs, 1, "sus_ver");
 			} else {
-				// sus_ver = 1;
+				substream->sus_ver = 1;
 			}
 
-			GF_SAFEALLOC(substream, GF_AC4SubStream);
 			gf_ac4_substream_info_chan(bs,
 									   substream,
 									   presentation_version,
@@ -15357,31 +15995,37 @@ static Bool gf_ac4_substream_group_info(GF_BitStream *bs,
 									   speaker_index_mask,
 									   frame_rate_factor,
 									   ginfo->b_substreams_present,
-									   &ginfo->dolby_atmos_indicator);
+									   &ginfo->immersive_audio_indicator_ims);
 			gf_list_add(ginfo->substreams, substream);
 
-			if (ginfo->b_hsf_ext) {
-				gf_ac4_hsf_ext_substream_info(bs, ginfo->b_substreams_present);
-			}
+			ginfo->immersive_audio_indicator |= substream->b_ajoc;
 
-			ginfo->dolby_atmos_indicator |= substream->b_ajoc;
+			if (ginfo->b_hsf_ext) {
+				GF_SAFEALLOC(substream, GF_AC4SubStream);
+				if (!substream) return GF_FALSE;
+
+				gf_ac4_hsf_ext_substream_info(bs, substream, ginfo->b_substreams_present);
+				gf_list_add(ginfo->substreams, substream);
+			}
+			if (gf_bs_is_overflow(bs)) return GF_FALSE;
 		}
 	}
 	else {
+
 		// indicate whether there is a non-channel based substream
 		*b_obj_or_ajoc = 1;
 
 		if (gf_bs_read_int_log(bs, 1, "b_oamd_substream")) {
-			gf_ac4_oamd_substream_info(bs, ginfo->b_substreams_present);
-		}
+			GF_SAFEALLOC(substream, GF_AC4SubStream);
+			if (!substream) return GF_FALSE;
 
-		if (ginfo->substreams) {
-			gf_list_del(ginfo->substreams);
+			gf_ac4_oamd_substream_info(bs, substream, ginfo->b_substreams_present);
+			gf_list_add(ginfo->substreams, substream);
 		}
-		ginfo->substreams = gf_list_new();
 
 		for (i = 0; i < ginfo->n_lf_substreams; i++) {
 			GF_SAFEALLOC(substream, GF_AC4SubStream);
+			if (!substream) return GF_FALSE;
 			local_channel_count = 0;
 
 			substream->b_ajoc = gf_bs_read_int_log(bs, 1, "b_ajoc");
@@ -15393,8 +16037,14 @@ static Bool gf_ac4_substream_group_info(GF_BitStream *bs,
 										   fs_index,
 										   frame_rate_factor,
 										   ginfo->b_substreams_present);
+				gf_list_add(ginfo->substreams, substream);
+
 				if (ginfo->b_hsf_ext) {
-					gf_ac4_hsf_ext_substream_info(bs, ginfo->b_substreams_present);
+					GF_SAFEALLOC(substream, GF_AC4SubStream);
+					if (!substream) return GF_FALSE;
+
+					gf_ac4_hsf_ext_substream_info(bs, substream, ginfo->b_substreams_present);
+					gf_list_add(ginfo->substreams, substream);
 				}
 			} else {
 				gf_ac4_substream_info_obj(bs,
@@ -15404,17 +16054,23 @@ static Bool gf_ac4_substream_group_info(GF_BitStream *bs,
 										  fs_index,
 										  frame_rate_factor,
 										  ginfo->b_substreams_present);
+				gf_list_add(ginfo->substreams, substream);
+
 				if (ginfo->b_hsf_ext) {
-					gf_ac4_hsf_ext_substream_info(bs, ginfo->b_substreams_present);
+					GF_SAFEALLOC(substream, GF_AC4SubStream);
+					if (!substream) return GF_FALSE;
+
+					gf_ac4_hsf_ext_substream_info(bs, substream, ginfo->b_substreams_present);
+					gf_list_add(ginfo->substreams, substream);
 				}
 			}
-			gf_list_add(ginfo->substreams, substream);
 
 			if (*channel_count < local_channel_count) {
 				*channel_count = local_channel_count;
 			}
 
-			ginfo->dolby_atmos_indicator |= substream->b_ajoc;
+			ginfo->immersive_audio_indicator |= substream->b_ajoc;
+			if (gf_bs_is_overflow(bs)) return GF_FALSE;
 		}
 	}
 
@@ -15425,19 +16081,6 @@ static Bool gf_ac4_substream_group_info(GF_BitStream *bs,
 	return GF_TRUE;
 }
 
-static u32 gf_ac4_sgi_specifier(GF_BitStream *bs, u8 bitstream_version)
-{
-	u32 group_index = 0;
-	if (bitstream_version == 1) {
-		// bitstream_version 1 is not supported.
-	} else {
-		group_index = gf_bs_read_int_log(bs, 3, "group_index");
-		if (group_index == 7) {
-			group_index += gf_ac4_variable_bits(bs, 2);
-		}
-	}
-	return group_index;
-}
 
 static Bool gf_ac4_presentation_config_ext_info(GF_BitStream *bs,
 												GF_AC4PresentationV1* pinfo,
@@ -15450,38 +16093,61 @@ static Bool gf_ac4_presentation_config_ext_info(GF_BitStream *bs,
 		pinfo->n_skip_bytes += gf_ac4_variable_bits(bs, 2) << 5;
 	}
 	if (bitstream_version == 1 && pinfo->presentation_config == 7) {
-		// bitstream_version 1 is not supported.
+		// bitstream_version <= 1 is deprecated
+		// u32 n_bits_read = gf_ac4_presentation_v1_info();
+		// if (n_bits_read % 8) {
+		// 	u32 n_skip_bits = 8 - (n_bits_read % 8);
+		// 	gf_bs_read_int_log(bs, n_skip_bits, "reserved");
+		// 	n_bits_read += n_skip_bits;
+		// }
+		// pinfo->n_skip_bytes = n_skip_bytes - (n_bits_read / 8);
 	}
 	for (i = 0; i < pinfo->n_skip_bytes; i++) {
 		gf_bs_read_int_log(bs, 8, "reserved");
+		if (gf_bs_is_overflow(bs)) return GF_FALSE;
 	}
 	return GF_TRUE;
 }
 
-static Bool gf_ac4_presentation_substream_info(GF_BitStream *bs)
+static Bool gf_ac4_presentation_substream_info(GF_BitStream *bs, GF_AC4SubStream* substream)
 {
-	u32 substream_index;
-	gf_bs_read_int_log(bs, 1, "b_alternative");
-	gf_bs_read_int_log(bs, 1, "b_pres_ndot");
-	substream_index = gf_bs_read_int_log(bs, 2, "substream_index");
-	if (substream_index == 3) {
-		substream_index += gf_ac4_variable_bits(bs, 2);
-	}
+	substream->b_alternative = gf_bs_read_int_log(bs, 1, "b_alternative");
+	substream->b_pres_ndot = gf_bs_read_int_log(bs, 1, "b_pres_ndot");
+
+	substream->type = GF_AC4_PRESENTATION_SUBSTREAM_INFO;
+	substream->substream_index = gf_ac4_read_substream_index(bs);
+
 	return GF_TRUE;
 }
 
-static Bool gf_ac4_sgi_specifier_add(GF_BitStream *bs,
+static Bool gf_ac4_sgi_specifier(GF_BitStream *bs,
 									GF_List *idx_list,
 									u8 bitstream_version,
 									u32 *group_index) {
 	u32 *idx = NULL;
+	u32 value = 0;
 
-	GF_SAFEALLOC(idx, u32);
-	*idx = gf_ac4_sgi_specifier(bs, bitstream_version);
-	gf_list_add(idx_list, idx);
+	if (bitstream_version == 1) {
+		// bitstream_version <=1 is deprecated
+		// gf_ac4_substream_group_info();
+	} else {
+		value = gf_bs_read_int_log(bs, 3, "group_index");
+		if (value == 7) {
+			value += gf_ac4_variable_bits(bs, 2);
+		}
 
-	// Mark the max group index
-	*group_index = MAX(*group_index, *idx);
+		GF_SAFEALLOC(idx, u32);
+		if (!idx) {
+			GF_LOG(GF_LOG_ERROR, GF_LOG_CODING, ("Failed to allocate memory for group index in ac4 sgi specifier"));
+			return GF_FALSE;
+		}
+		*idx = value;
+		gf_list_add(idx_list, idx);
+
+		// Mark the max group index
+		*group_index = MAX(*group_index, *idx);
+	}
+
 	return GF_TRUE;
 }
 
@@ -15494,6 +16160,7 @@ static Bool gf_ac4_presentation_v1_info(GF_BitStream *bs,
 	u32 group_index = 0, b_single_substream_group, i;
 	GF_List *substream_group_indexes = gf_list_new();
 	u32 emdf_version, key_id;
+	GF_AC4SubStream* substream;
 
 	b_single_substream_group = gf_bs_read_int_log(bs, 1, "b_single_substream_group");
 	if (b_single_substream_group != 1) {
@@ -15519,7 +16186,7 @@ static Bool gf_ac4_presentation_v1_info(GF_BitStream *bs,
 	}
 	else {
 		if (bitstream_version != 1) {
-			pinfo->mdcompat = gf_bs_read_int_log(bs, 3, "mdcompat");
+			pinfo->md_compat = gf_bs_read_int_log(bs, 3, "md_compat");
 		}
 		pinfo->b_presentation_id = gf_bs_read_int_log(bs, 1, "b_presentation_id");
 		if (pinfo->b_presentation_id) {
@@ -15528,7 +16195,12 @@ static Bool gf_ac4_presentation_v1_info(GF_BitStream *bs,
 
 		gf_ac4_frame_rate_multiply_info(bs, pinfo, frame_rate_index);
 		gf_ac4_frame_rate_fractions_info(bs, pinfo, frame_rate_index);
-		gf_ac4_emdf_info(bs, &emdf_version, &key_id);
+
+		if (!pinfo->substreams) pinfo->substreams = gf_list_new();
+		if (!pinfo->substreams) return GF_FALSE;
+
+		gf_ac4_emdf_info(bs, pinfo->substreams, &emdf_version, &key_id);
+
 		pinfo->presentation_emdf_version = emdf_version;
 		pinfo->presentation_key_id = key_id;
 
@@ -15538,7 +16210,7 @@ static Bool gf_ac4_presentation_v1_info(GF_BitStream *bs,
 		}
 
 		if (b_single_substream_group == 1) {
-			gf_ac4_sgi_specifier_add(bs, substream_group_indexes, bitstream_version, &group_index);
+			gf_ac4_sgi_specifier(bs, substream_group_indexes, bitstream_version, &group_index);
 			pinfo->n_substream_groups = 1;
 		}
 		else {
@@ -15546,48 +16218,48 @@ static Bool gf_ac4_presentation_v1_info(GF_BitStream *bs,
 			switch (pinfo->presentation_config) {
 				case 0:
 					/* Music and Effects + Dialogue */
-					gf_ac4_sgi_specifier_add(bs, substream_group_indexes, bitstream_version, &group_index);
-					gf_ac4_sgi_specifier_add(bs, substream_group_indexes, bitstream_version, &group_index);
+					gf_ac4_sgi_specifier(bs, substream_group_indexes, bitstream_version, &group_index);
+					gf_ac4_sgi_specifier(bs, substream_group_indexes, bitstream_version, &group_index);
 					pinfo->n_substream_groups = 2;
 					break;
 				case 1:
 					/* Main + DE */
-					gf_ac4_sgi_specifier_add(bs, substream_group_indexes, bitstream_version, &group_index);
-					gf_ac4_sgi_specifier_add(bs, substream_group_indexes, bitstream_version, &group_index);
-					// In ETSI TS 103 190-2 V1.2.1 (2018-02), this should be 1
+					gf_ac4_sgi_specifier(bs, substream_group_indexes, bitstream_version, &group_index);
+					gf_ac4_sgi_specifier(bs, substream_group_indexes, bitstream_version, &group_index);
+					// In ETSI TS 103 190-2 V1.3.1 (2025-07), this should be 1
 					// Main + DE are considered as one substream group in logic, but there are two substream group configurations spearately in bitstream
 					pinfo->n_substream_groups = 2;
 					break;
 				case 2:
 					/* Main + Associated Audio */
-					gf_ac4_sgi_specifier_add(bs, substream_group_indexes, bitstream_version, &group_index);
-					gf_ac4_sgi_specifier_add(bs, substream_group_indexes, bitstream_version, &group_index);
+					gf_ac4_sgi_specifier(bs, substream_group_indexes, bitstream_version, &group_index);
+					gf_ac4_sgi_specifier(bs, substream_group_indexes, bitstream_version, &group_index);
 					pinfo->n_substream_groups = 2;
 					break;
 				case 3:
 					/* Music and Effects + Dialogue + Associated Audio */
-					gf_ac4_sgi_specifier_add(bs, substream_group_indexes, bitstream_version, &group_index);
-					gf_ac4_sgi_specifier_add(bs, substream_group_indexes, bitstream_version, &group_index);
-					gf_ac4_sgi_specifier_add(bs, substream_group_indexes, bitstream_version, &group_index);
+					gf_ac4_sgi_specifier(bs, substream_group_indexes, bitstream_version, &group_index);
+					gf_ac4_sgi_specifier(bs, substream_group_indexes, bitstream_version, &group_index);
+					gf_ac4_sgi_specifier(bs, substream_group_indexes, bitstream_version, &group_index);
 					pinfo->n_substream_groups = 3;
 					break;
 				case 4:
 				/* Main + DE + Associated Audio */
-					gf_ac4_sgi_specifier_add(bs, substream_group_indexes, bitstream_version, &group_index);
-					gf_ac4_sgi_specifier_add(bs, substream_group_indexes, bitstream_version, &group_index);
-					gf_ac4_sgi_specifier_add(bs, substream_group_indexes, bitstream_version, &group_index);
-					// In ETSI TS 103 190-2 V1.2.1 (2018-02), this should be 2
+					gf_ac4_sgi_specifier(bs, substream_group_indexes, bitstream_version, &group_index);
+					gf_ac4_sgi_specifier(bs, substream_group_indexes, bitstream_version, &group_index);
+					gf_ac4_sgi_specifier(bs, substream_group_indexes, bitstream_version, &group_index);
+					// In ETSI TS 103 190-2 V1.3.1 (2025-07), this should be 2
 					pinfo->n_substream_groups = 3;
 					break;
 				case 5:
 					/* Arbitrary number of roles and substream groups */
-					pinfo->n_substream_groups = gf_bs_read_int_log(bs, 1, "n_substream_groups_minus2") + 2;
+					pinfo->n_substream_groups = gf_bs_read_int_log(bs, 2, "n_substream_groups_minus2") + 2;
 					if (pinfo->n_substream_groups == 5) {
 						pinfo->n_substream_groups += gf_ac4_variable_bits(bs, 2);
 					}
 
 					for (i = 0; i < pinfo->n_substream_groups; i++) {
-						gf_ac4_sgi_specifier_add(bs, substream_group_indexes, bitstream_version, &group_index);
+						gf_ac4_sgi_specifier(bs, substream_group_indexes, bitstream_version, &group_index);
 					}
 					break;
 				default:
@@ -15603,15 +16275,26 @@ static Bool gf_ac4_presentation_v1_info(GF_BitStream *bs,
 			pinfo->b_pre_virtualized  = 1;
 		}
 		pinfo->b_add_emdf_substreams = gf_bs_read_int_log(bs, 1, "b_add_emdf_substreams");
-		gf_ac4_presentation_substream_info(bs);
+
+		GF_SAFEALLOC(substream, GF_AC4SubStream);
+		if (!substream) return GF_FALSE;
+
+		gf_ac4_presentation_substream_info(bs, substream);
+		gf_list_add(pinfo->substreams, substream);
+
+		pinfo->b_alternative = substream->b_alternative;
 	}
 	if (pinfo->b_add_emdf_substreams) {
 		pinfo->n_add_emdf_substreams = gf_bs_read_int_log(bs, 2, "n_add_emdf_substreams");
 		if (pinfo->n_add_emdf_substreams == 0) {
 			pinfo->n_add_emdf_substreams = gf_ac4_variable_bits(bs, 2) + 4;
 		}
+
+		if (!pinfo->substreams) pinfo->substreams = gf_list_new();
+		if (!pinfo->substreams) return GF_FALSE;
+
 		for (i = 0; i < pinfo->n_add_emdf_substreams && i < MIN(GF_ARRAY_LENGTH(pinfo->substream_emdf_version), GF_ARRAY_LENGTH(pinfo->substream_key_id)); i++) {
-			gf_ac4_emdf_info(bs, &emdf_version, &key_id);
+			gf_ac4_emdf_info(bs, pinfo->substreams, &emdf_version, &key_id);
 
 			// ETSI TS 103 190-2 V1.2.1 (2018-02) E.8.16 & E.8.17
 			pinfo->substream_emdf_version[i] = emdf_version;
@@ -15632,10 +16315,7 @@ static GF_AC4PresentationV1* gf_ac4_get_presentation_by_substreamgroup(GF_AC4Str
 
 	for(i = 0; i < stream->n_presentations; i++) {
 		p = gf_list_get(stream->presentations, i);
-		if (!p) {
-			GF_LOG(GF_LOG_ERROR, GF_LOG_CODING, ("[AC4] presentation %u/%u is NULL: ignoring\n", i, stream->n_presentations));
-			continue;
-		}
+		if (!p) continue;
 		for (j = 0; j < p->n_substream_groups; j++) {
 			x = gf_list_get(p->substream_group_indexs, j);
 			if(x && idx == *x) {
@@ -15660,73 +16340,56 @@ static Bool gf_ac4_is_substream_group_part_of_default_presentation(GF_List *pres
 	return GF_FALSE;
 }
 
+// ETSI TS 103 190-2 V1.3.1 (2025-07) Table A.27 presentation_v1_channel_groups
 static u32 gf_ac4_get_channel_count_from_speaker_group_index_mask(u32 mask)
 {
-	u32 ch= 0;
-	if ((mask & 1) != 0) { // 0: L,R 0b1
-		ch += 2;
-	}
-	if ((mask & 2) != 0) { // 1: C 0b10
-		ch += 1;
-	}
-	if ((mask & 4) != 0) { // 2: Ls,Rs 0b100
-		ch += 2;
-	}
-	if ((mask & 8) != 0) { // 3: Lb,Rb 0b1000
-		ch += 2;
-	}
-	if ((mask & 16) != 0) { // 4: Tfl,Tfr 0b10000
-		ch += 2;
-	}
-	if ((mask & 32) != 0) { // 5: Tbl,Tbr 0b100000
-		ch += 2;
-	}
-	if ((mask & 64) != 0) { // 6: LFE 0b1000000
-		ch += 1;
-	}
-	if ((mask & 128) != 0) { // 7: TL,TR 0b10000000
-		ch += 2;
-	}
-	if ((mask & 256) != 0) { // 8: Tsl,Tsr 0b100000000
-		ch += 2;
-	}
-	if ((mask & 512) != 0) { // 9: Tfc
-		ch += 1;
-	}
-	if ((mask & 1024) != 0) { // 10: Tbc
-		ch += 1;
-	}
-	if ((mask & 2048) != 0) { // 11: Tc
-		ch += 1;
-	}
-	if ((mask & 4096) != 0) { // 12: LFE2
-		ch += 1;
-	}
-	if ((mask & 8192) != 0) { // 13: Bfl,Bfr
-		ch += 2;
-	}
-	if ((mask & 16384) != 0) { // 14: Bfc
-		ch += 1;
-	}
-	if ((mask & 32768) != 0) { // 15: Cb
-		ch += 1;
-	}
-	if ((mask & 65536) != 0) { // 16: Lscr,Rscr
-		ch += 2;
-	}
-	if ((mask & 131072) != 0) { // 17: Lw,Rw
-		ch += 2;
-	}
-	if ((mask & 262144) != 0) { // 18: Vhl,Vhr
-		ch += 2;
-	}
-	if ((mask & 1) != 0 && (mask & 2) != 0 && ch == 3) { // mono_stereo
-		ch = 2;
-	}
-	return ch;
+	u32 channel_count = 0;
+    if ((mask & 1) != 0) //  0: L,R
+        channel_count += 2;
+    if ((mask & (1 << 1)) != 0) //  1: C
+        channel_count += 1;
+    if ((mask & (1 << 2)) != 0) //  2: Ls,Rs
+        channel_count += 2;
+    if ((mask & (1 << 3)) != 0) //  3: Lb,Rb
+        channel_count += 2;
+    if ((mask & (1 << 4)) != 0) //  4: Tfl,Tfr
+        channel_count += 2;
+    if ((mask & (1 << 5)) != 0) //  5: Tbl,Tbr
+        channel_count += 2;
+    if ((mask & (1 << 6)) != 0) //  6: LFE
+        channel_count += 1;
+    if ((mask & (1 << 7)) != 0) //  7: TL,TR
+        channel_count += 2;
+    if ((mask & (1 << 8)) != 0) //  8: Tsl,Tsr
+        channel_count += 2;
+    if ((mask & (1 << 9)) != 0) //  9: Tfc
+        channel_count += 1;
+    if ((mask & (1 << 10)) != 0) //  10: Tbc
+        channel_count += 1;
+    if ((mask & (1 << 11)) != 0) //  11: Tc
+        channel_count += 1;
+    if ((mask & (1 << 12)) != 0) //  12: LFE2
+        channel_count += 1;
+    if ((mask & (1 << 13)) != 0) //  13: Bfl,Bfr
+        channel_count += 2;
+    if ((mask & (1 << 14)) != 0) //  14: Bfc
+        channel_count += 1;
+    if ((mask & (1 << 15)) != 0) //  15: Cb
+        channel_count += 1;
+    if ((mask & (1 << 16)) != 0) //  16: Lscr,Rscr
+        channel_count += 2;
+    if ((mask & (1 << 17)) != 0) //  17: Lw,Rw
+        channel_count += 2;
+    if ((mask & (1 << 18)) != 0) //  18: Vhl,Vhr
+        channel_count += 2;
+
+    if ((mask & 1) != 0 && (mask & 2) != 0 && channel_count == 3)
+        channel_count = 2;
+
+    return channel_count;
 }
 
-s32 gf_ac4_cfg_super_set(s32 lvalue, s32 rvalue)
+static s32 gf_ac4_cfg_super_set(s32 lvalue, s32 rvalue)
 {
 	// This function takes two ch_mode values and returns one ch_mode value. The returned ch_mode value indicates the lowest possible ch_mode which includes all channels present in the two provided ch_mode values.
 	if ((lvalue == -1) || (lvalue > 15)) return rvalue;
@@ -15734,63 +16397,187 @@ s32 gf_ac4_cfg_super_set(s32 lvalue, s32 rvalue)
 	return AC4_SUPER_SET_CH_MODE[lvalue][rvalue];
 }
 
-static s32 gf_ac4_presentation_ch_mode(GF_AC4PresentationV1 *p)
+static u32 gf_ac4_convert_obj_channel_mask_to_ch_mode(u32 channel_mask)
 {
-	s32 pres_ch_mode = -1, b_obj_or_ajoc = 0;
-	u32 i, j;
-	GF_AC4SubStreamGroupV1 *group;
-	GF_AC4SubStream *substream;
-
-	// ETSI TS 103 190-2 V1.2.1 (2018-02) 6.3.3.1.27 Table 91
-	for (i = 0; i < p->n_substream_groups; i++){
-		group = gf_list_get(p->substream_groups, i);
-		if (!group) continue;
-		for (j = 0; j < group->n_lf_substreams; j++){
-			substream = gf_list_get(group->substreams, j);
-			if (!substream) continue;
-			if (group->b_channel_coded){
-				pres_ch_mode = gf_ac4_cfg_super_set(pres_ch_mode, substream->ch_mode);
-			}else {
-				b_obj_or_ajoc = 1;
-			}
-		}
-	}
-	if (b_obj_or_ajoc == 1) {
-		pres_ch_mode = -1;
-	}
-	return pres_ch_mode;
+    // ETSI TS 103 190-1 V1.4.1 (2025-07) Table 88
+    s32 ch_mode = 0;
+    // bit 0-16:  L R C LFE Ls Rs Lb Rb Tfl Tfr Tsl Tsr Tbl Tbr Lw Rw LFE2
+    switch (channel_mask) {
+        // Mono
+        case 0x00001:  // bit 0: L
+            ch_mode = AC4_CH_MODE_MONO;
+            break;
+        // Stereo
+        case 0x00003:  // bit 0,1: L,R
+            ch_mode = AC4_CH_MODE_STEREO;
+            break;
+        // 3.0
+        case 0x00007:  // bit 0,1,2: L,R,C
+            ch_mode = AC4_CH_MODE_3_0;
+            break;
+        // 5.0
+        case 0x00037:  // bit 0,1,2,4,5: L,R,C,Ls,Rs
+            ch_mode = AC4_CH_MODE_5_0;
+            break;
+        // 5.1
+        case 0x0003F:  // bit 0,1,2,3,4,5: L,R,C,LFE,Ls,Rs
+            ch_mode = AC4_CH_MODE_5_1;
+            break;
+        // 7.0: 3/4/0 (L, C, R, Ls, Rs, Lb, Rb)
+        case 0x000F7:  // bit 0,1,2,4,5,6,7
+            ch_mode = AC4_CH_MODE_7_0_34;
+            break;
+        // 7.1: 3/4/0.1 (L, C, R, Ls, Rs, Lb, Rb, LFE)
+        case 0x000FF:  // bit 0,1,2,3,4,5,6,7
+            ch_mode = AC4_CH_MODE_7_1_34;
+            break;
+        // 7.0: 5/2/0 (L, C, R, Lw, Rw, Ls, Rs
+        case 0xC037:  // bit 0,1,2,4,5,14,15
+            ch_mode = AC4_CH_MODE_7_0_52;
+            break;
+        // 7.1: 5/2/0.1 (L, C, R, Lw, Rw, Ls, Rs, LFE)
+        case 0xC03F:  // bit 0,1,2,3,4,5,14,15
+            ch_mode = AC4_CH_MODE_7_1_52;
+            break;
+        // 7.0: 3/2/2 (L, C, R, Ls, Rs, Tfl, Tfr)
+        case 0x00337:  // bit 0,1,2,4,5,8,9
+            ch_mode = AC4_CH_MODE_7_0_322;
+            break;
+        // 7.1: 3/2/2.1 (L, C, R, Ls, Rs, Tfl, Tfr, LFE)
+        case 0x0033F:  // bit 0,1,2,3,4,5,8,9
+            ch_mode = AC4_CH_MODE_7_1_322;
+            break;
+        // 5.0.2 / 5.0.4 / 7.0.4 are all signaled as 7.0.4
+        case 0x00C37:  // 5.0.2: bit 0,1,2,4,5,10,11
+        case 0x03337:  // 5.0.4: bit 0,1,2,4,5,8,9,12,13
+        case 0x033F7:  // 7.0.4: bit 0,1,2,4,5,6,7,8,9,12,13
+            ch_mode = AC4_CH_MODE_7_0_4;
+            break;
+        // 5.1.2 / 5.1.4 / 7.1.4 are all signaled as 7.1.4
+        case 0x00C3F:  // 5.1.2: bit 0,1,2,3,4,5,10,11
+        case 0x0333F:  // 5.1.4: bit 0,1,2,3,4,5,8,9,12,13
+        case 0x033FF:  // 7.1.4: bit 0,1,2,3,4,5,6,7,8,9,12,13
+            ch_mode = AC4_CH_MODE_7_1_4;
+            break;
+        // 9.0.4: 7.0.4 + Lw, Rw
+        case 0x0F3F7:  // bit 0,1,2,4,5,6,7,8,9,12,13,14,15
+            ch_mode = AC4_CH_MODE_9_0_4;
+            break;
+        // 9.1.4: 7.1.4 + Lw, Rw
+        case 0x0F3FF:  // bit 0,1,2,3,4,5,6,7,8,9,12,13,14,15
+            ch_mode = AC4_CH_MODE_9_1_4;
+            break;
+        default:
+            ch_mode = -1;
+            break;
+    }
+    return ch_mode;
 }
 
-static u32 gf_ac4_presentation_channel_mask_v1(GF_AC4PresentationV1 *p)
+static u32 gf_ac4_convert_obj_channel_mask_to_channel_mask_v1(u32 mask)
 {
-	u32 channel_mask = 0, i, j;
-	u8 b_obj_or_ajoc = 0;
+	// From bit 0-16:  L R C LFE Ls Rs Lb Rb Tfl Tfr Tsl Tsr Tbl Tbr Lw Rw LFE2
+	// To: ETSI TS 103 190-2 V1.3.1 (2025-07) Table A.27
+	u32 ret = 0;
+	if (mask & 1 && mask & (1 << 1)) ret |= 1;  				//  to bit 0: L,R
+	if (mask & (1 << 2)) ret |= 2; 			    				//  to bit 1: C
+	if (mask & (1 << 3)) ret |= (1 << 6);       				//  to bit 6: LFE
+	if (mask & (1 << 4) && mask & (1 << 5)) ret |= (1 << 2);  	//  to bit 2: Ls,Rs
+	if (mask & (1 << 6) && mask & (1 << 7)) ret |= (1 << 3);  	//  to bit 3: Lb,Rb
+	if (mask & (1 << 8) && mask & (1 << 9)) ret |= (1 << 4);  	//  to bit 4: Tfl,Tfr
+	if (mask & (1 << 10) && mask & (1 << 11)) ret |= (1 << 7);  //  to bit 7: Tsl,Tsr
+	if (mask & (1 << 12) && mask & (1 << 13)) ret |= (1 << 5);  	//  to bit 5: Tbl,Tbr
+	if (mask & (1 << 14) && mask & (1 << 15)) ret |= (1 << 17);  	//  to bit 17: Lw,Rw
+	if (mask & (1 << 16)) ret |= (1 << 12);  						//  to bit 12: LFE2
+    return ret;
+}
+
+static Bool gf_ac4_is_lf_substream(GF_AC4SubStream *substream)
+{
+	// group->substreams also holds the OAMD and HSF extension substream info, which are not LF substreams
+	if (!substream) return GF_FALSE;
+	if (substream->type == GF_AC4_OAMD_SUBSTREAM_INFO) return GF_FALSE;
+	if (substream->type == GF_AC4_HSF_EXT_SUBSTREAM_INFO) return GF_FALSE;
+	return GF_TRUE;
+}
+
+static s32 gf_ac4_assign_presentation_channel(GF_AC4PresentationV1 *p)
+{
+	s32 pres_ch_mode = -1;
+    u8 b_obj_or_ajoc = 0/*, b_has_dyn = 0, b_has_isf = 0*/;
+	u32 i, j, merged_mask = 0;
 	GF_AC4SubStreamGroupV1 *group;
 	GF_AC4SubStream *substream;
+	u32 channel_mask = 0;
 
-	// ETSI TS 103 190-2 V1.2.1 (2018-02) E.10.14
+	// ETSI TS 103 190-2 V1.3.1 (2025-07) 6.3.3.1.27
 	for (i = 0; i < p->n_substream_groups; i++){
 		group = gf_list_get(p->substream_groups, i);
 		if (!group) continue;
-		for (j = 0; j < group->n_lf_substreams; j++){
+
+		for (j = 0; j < gf_list_count(group->substreams); j++){
 			substream = gf_list_get(group->substreams, j);
+			if (!gf_ac4_is_lf_substream(substream)) continue;
+
+			// Dolby AC-4 Streams Within the ISO Base Media File Format Guidelines for multiplexers v1.0rc0
+			// section 3.1.1.1
 			if (group->b_channel_coded){
-				channel_mask |= substream->dsi_substream_channel_mask;
-			}else {
+				pres_ch_mode = gf_ac4_cfg_super_set(pres_ch_mode, substream->ch_mode);
+				channel_mask |= substream->dsi_substream_channel_groups;
+			} else {
 				b_obj_or_ajoc = 1;
 			}
 		}
 	}
 
-	// TODO: temporary solution according to Dolby's internal discussion
-	if (channel_mask == 0x03) { channel_mask = 0x01;}
+	if (b_obj_or_ajoc == 0) {
+		// TODO: temporary solution according to Dolby's internal discussion
+		if (channel_mask == 0x03) channel_mask = 0x01;
 
-	// If one substream contains Tfl, Tfr, Tbl, Tbr, Tl and Tr shall be removed.
-	if ((channel_mask & 0x30) && (channel_mask & 0x80))  { channel_mask &= ~0x80;}
+		// If one substream contains Tfl, Tfr, Tbl, Tbr, Tl and Tr shall be removed.
+		if ((channel_mask & 0x30) && (channel_mask & 0x80)) channel_mask &= ~0x80;
 
-	// objective channel mask
-	if (b_obj_or_ajoc == 1) { channel_mask = 0x800000; }
-	return channel_mask;
+		p->presentation_v1_channel_groups = channel_mask;
+	} else {
+		// derive an appropriate channel configuration from the first substream group (Dolby AC-4 Streams Within the ISO Base Media File Format)
+		u32 other_objs = 0;
+		s32 ch_mode = -1;
+		channel_mask = 0;
+		group = gf_list_get(p->substream_groups, 0);
+		if (!group) return -1;
+
+		for (j = 0; j < gf_list_count(group->substreams); j++){
+			substream = gf_list_get(group->substreams, j);
+			if (!gf_ac4_is_lf_substream(substream)) continue;
+
+			if (group->b_channel_coded) {
+				ch_mode = gf_ac4_cfg_super_set(ch_mode, substream->ch_mode);
+				channel_mask |= substream->dsi_substream_channel_groups;
+			}
+			merged_mask |= gf_ac4_get_obj_channel_mask(substream);
+			// the LFE of an A-JOC substream is not part of the bed assignment, it is signaled by b_lfe
+			if (substream->b_lfe) merged_mask |= 0x8;
+			other_objs += substream->other_objs;
+		}
+
+		if (other_objs != 0) {
+			// there are other objects beside the bed object, signal as object-based
+            pres_ch_mode = -1;
+			p->presentation_v1_channel_groups = 0;
+        } else if (group->b_channel_coded) {
+			// if the group is channel coded
+			pres_ch_mode = ch_mode;
+			p->presentation_v1_channel_groups = channel_mask;
+		} else {
+			// there are no other objects beside the bed object, but the bed object is not channel coded
+			pres_ch_mode = gf_ac4_convert_obj_channel_mask_to_ch_mode(merged_mask);
+			p->presentation_v1_channel_groups = gf_ac4_convert_obj_channel_mask_to_channel_mask_v1(merged_mask);
+		}
+	}
+
+	p->b_presentation_channel_coded = (pres_ch_mode == -1) ? 0: 1;
+
+	return pres_ch_mode;
 }
 
 static u8 gf_ac4_pres_b_4_back_channels_present(GF_AC4PresentationV1 *p)
@@ -15804,8 +16591,9 @@ static u8 gf_ac4_pres_b_4_back_channels_present(GF_AC4PresentationV1 *p)
 	for (i = 0; i < p->n_substream_groups; i ++){
 		group = gf_list_get(p->substream_groups, i);
 		if (!group) continue;
-		for (j = 0; j < group->n_lf_substreams; j++){
+		for (j = 0; j < gf_list_count(group->substreams); j++){
 			substream = gf_list_get(group->substreams, j);
+			if (!gf_ac4_is_lf_substream(substream)) continue;
 			mask |= substream->b_4_back_channels_present;
 		}
 	}
@@ -15823,8 +16611,9 @@ static u8 gf_ac4_pres_top_channel_pairs(GF_AC4PresentationV1 *p)
 	for (i = 0; i < p->n_substream_groups; i ++){
 		group = gf_list_get(p->substream_groups, i);
 		if (!group) continue;
-		for (j = 0; j < group->n_lf_substreams; j++){
+		for (j = 0; j < gf_list_count(group->substreams); j++){
 			substream = gf_list_get(group->substreams, j);
+			if (!gf_ac4_is_lf_substream(substream)) continue;
 			if (tmp_pres_top_channel_pairs < substream->top_channels_present) {
 				tmp_pres_top_channel_pairs = substream->top_channels_present;
 			}
@@ -15874,13 +16663,13 @@ static s32 gf_ac4_get_b_presentation_core_differs(GF_AC4PresentationV1 *p, s32 p
 	GF_AC4SubStreamGroupV1 *group;
 	GF_AC4SubStream *substream;
 
-	// ETSI TS 103 190-2 V1.2.1 (2018-02) Table 93
+	// ETSI TS 103 190-2 V1.3.1 (2025-07) Pseudocode 26
 	for (i = 0; i < p->n_substream_groups; i ++){
 		group = gf_list_get(p->substream_groups, i);
 		if (!group) continue;
-		for (j = 0; j < group->n_lf_substreams; j++){
+		for (j = 0; j < gf_list_count(group->substreams); j++){
 			substream = gf_list_get(group->substreams, j);
-			if (!substream) continue;
+			if (!gf_ac4_is_lf_substream(substream)) continue;
 			if (group->b_channel_coded){
 				ch_mode_core = gf_ac4_get_ch_mode_core(group->b_channel_coded,
 													   substream->b_ajoc,
@@ -15915,10 +16704,62 @@ static s32 gf_ac4_get_b_presentation_core_differs(GF_AC4PresentationV1 *p, s32 p
 	return pres_ch_mode_core;
 }
 
-static Bool gf_ac4_substream_index_table(GF_BitStream *bs, GF_AC4Config* hdr)
+static Bool gf_ac4_assign_substream_info(u32 index, GF_AC4SubStreamInfo *info, GF_List *hdr_p_list, GF_List *parsed_substream_groups)
 {
-	u32 n_substreams, s; //, substream_size;
+	u32 s, g, p;
+	GF_AC4SubStream *substream;
+	GF_AC4SubStreamGroupV1 *group;
+	GF_AC4PresentationV1 *presentation;
+
+	// find substream info in presentation
+	for (p = 0; p < gf_list_count(hdr_p_list); p++) {
+		presentation = (GF_AC4PresentationV1*)gf_list_get(hdr_p_list, p);
+		if (!presentation) continue;
+
+		if (presentation->substreams) {
+			for (s = 0; s < gf_list_count(presentation->substreams); s++) {
+				substream = gf_list_get(presentation->substreams, s);
+				if (substream && substream->substream_index == index) {
+					info->substream = substream;
+					info->substream_group = NULL;
+					info->presentation = presentation;
+
+					return GF_TRUE;
+				}
+			}
+		}
+		// find substream info in substream group
+		if (presentation->substream_groups) {
+			for (g = 0; g < gf_list_count(presentation->substream_groups); g++) {
+				group = (GF_AC4SubStreamGroupV1*)gf_list_get(presentation->substream_groups, g);
+				if (group->b_substreams_present && group->substreams) {
+					for (s = 0; s < gf_list_count(group->substreams); s++) {
+						substream = gf_list_get(group->substreams, s);
+						if (substream && substream->substream_index == index) {
+							info->substream = substream;
+							info->substream_group = group;
+							info->presentation = presentation;
+
+							return GF_TRUE;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return GF_FALSE;
+}
+
+static u32 gf_ac4_substream_index_table(GF_BitStream *bs,
+										GF_List *substream_index_table,
+										GF_List *hdr_p_list,
+										GF_List *parsed_substream_groups)
+{
+	u32 n_substreams, i;
 	u8 b_size_present, b_more_bits;
+	u32 size = 0;
+	GF_AC4SubStreamInfo *info;
 
 	n_substreams = gf_bs_read_int_log(bs, 2, "n_substreams");
     if (n_substreams == 0) {
@@ -15929,33 +16770,1184 @@ static Bool gf_ac4_substream_index_table(GF_BitStream *bs, GF_AC4Config* hdr)
     } else {
         b_size_present = 1;
     }
+
     if (b_size_present) {
-        for (s = 0; s < n_substreams && gf_bs_available(bs); s++) {
-            b_more_bits = gf_bs_read_int_log(bs, 1, "b_more_bits");
-            /*substream_size = */gf_bs_read_int_log(bs, 10, "substream_size");
+        for (i = 0; i < n_substreams && gf_bs_available(bs); i++) {
+			b_more_bits = gf_bs_read_int_log(bs, 1, "b_more_bits");
+			size = gf_bs_read_int_log(bs, 10, "substream_size");
             if (b_more_bits) {
-                //substream_size += (gf_ac4_variable_bits(bs, 2) << 10);
-                gf_ac4_variable_bits(bs, 2);
+                size += (gf_ac4_variable_bits(bs, 2) << 10);
             }
+
+			GF_SAFEALLOC(info, GF_AC4SubStreamInfo);
+			if (!info) return 0;
+
+			info->size = size;
+			info->substream = NULL;
+			info->substream_group = NULL;
+			info->presentation = NULL;
+
+			// find the substream with substream_index = i in parsed_substream_groups
+			gf_ac4_assign_substream_info(i, info, hdr_p_list, parsed_substream_groups);
+
+			gf_list_add(substream_index_table, info);
         }
     }
+	return n_substreams;
+}
+
+static Bool gf_ac4_de_config(GF_BitStream *bs, GF_AC4SubStream *substream)
+{
+	substream->de_method = gf_bs_read_int_log(bs, 2, "de_method");
+	gf_bs_read_int_log(bs, 2, "de_max_gain");
+	substream->de_channel_config = gf_bs_read_int_log(bs, 3, "de_channel_config");
+	return GF_TRUE;
+}
+
+/* ETSI TS 103 190-1 V1.4.1 (2025-07) Annex A.4 DE Huffman codebook tables */
+const u32 GF_AC4_DE_HCB_ABS_0_LEN[32] = {
+    3,  3,  4,  4,  5,  5,  5,  5,  4,  4,  3,  7,  7,  7,  8,  7,
+    7,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  7,  7,  8,
+};
+
+const u32 GF_AC4_DE_HCB_ABS_0_CW[32] = {
+    0x000006, 0x000003, 0x000009, 0x000001, 0x00001f, 0x00001d, 0x000015, 0x000017, 0x000000, 0x000003, 0x000002, 0x000079, 0x000015, 0x000010, 0x000029, 0x000078,
+    0x00005a, 0x000020, 0x00003d, 0x000039, 0x000022, 0x000021, 0x000028, 0x00002c, 0x000029, 0x000038, 0x000023, 0x00000b, 0x000009, 0x00005b, 0x000011, 0x000028,
+};
+
+const u32 GF_AC4_DE_HCB_DIFF_0_LEN[63] = {
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    14, 14, 13, 13, 13, 10, 10,  9,  8,  8,  7,  6,  5,  4,  3,  1,
+     3,  5,  5,  6,  7,  7,  7,  8,  8,  8, 10, 10, 10, 11, 11, 11,
+    11, 12, 12, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14, 13,
+};
+
+const u32 GF_AC4_DE_HCB_DIFF_0_CW[63] = {
+    0x0002b0, 0x0002b1, 0x0002b4, 0x0002b5, 0x0002b7, 0x0002b6, 0x0002ba, 0x0002bb, 0x0002bc, 0x00079d, 0x00148d, 0x0014b1, 0x00079e, 0x00079f, 0x00148f, 0x0014b6,
+    0x0014b4, 0x0014b5, 0x00014c, 0x000159, 0x0003cc, 0x00002a, 0x00014a, 0x00003d, 0x00000b, 0x000057, 0x000028, 0x000003, 0x000002, 0x000004, 0x000003, 0x000001,
+    0x000001, 0x00000b, 0x000000, 0x000006, 0x00002a, 0x00000e, 0x000004, 0x000053, 0x00001f, 0x000056, 0x000149, 0x000078, 0x000028, 0x000297, 0x000290, 0x0000f2,
+    0x000052, 0x000522, 0x0000a7, 0x000a59, 0x0003cd, 0x00015c, 0x0014b7, 0x0014b0, 0x00148e, 0x00148c, 0x00079c, 0x0002bf, 0x0002bd, 0x0002be, 0x00014d,
+};
+
+const u32 GF_AC4_DE_HCB_ABS_1_LEN[61] = {
+     9, 12, 12, 12, 12, 12, 12, 11, 10, 11, 11, 10, 10, 10, 10, 10,
+    10, 10,  9,  9,  9,  9,  8,  8,  8,  7,  6,  6,  6,  5,  1,  4,
+     5,  5,  5,  5,  5,  5,  6,  6,  5,  6,  7,  6,  7,  8,  8,  9,
+     9,  9,  9, 10, 10, 10, 11, 10, 11, 11, 12, 12, 10,
+};
+
+const u32 GF_AC4_DE_HCB_ABS_1_CW[61] = {
+    0x00015c, 0x000aea, 0x000aeb, 0x000c56, 0x000c78, 0x000c79, 0x000e51, 0x000427, 0x000210, 0x00062a, 0x00063d, 0x000212, 0x00021d, 0x00031d, 0x0002bb, 0x000314,
+    0x000390, 0x000395, 0x00010b, 0x00015f, 0x00018b, 0x0001cb, 0x000086, 0x0000ab, 0x0000c6, 0x000054, 0x000020, 0x000024, 0x000038, 0x00001e, 0x000000, 0x00000d,
+    0x00001f, 0x000017, 0x000016, 0x000014, 0x000013, 0x000011, 0x00003b, 0x00003a, 0x000019, 0x000025, 0x000073, 0x000030, 0x000056, 0x0000c4, 0x0000aa, 0x0001c9,
+    0x00015e, 0x00010f, 0x00010a, 0x000391, 0x00031c, 0x00021c, 0x000729, 0x000211, 0x000574, 0x000426, 0x000e50, 0x000c57, 0x00031f,
+};
+
+const u32 GF_AC4_DE_HCB_DIFF_1_LEN[121] = {
+    13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+    13, 13, 13, 13, 12, 13, 13, 13, 13, 13, 13, 12, 12, 12, 11, 12,
+    12, 12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 10, 10, 10, 10,  9,
+     9,  9,  8,  8,  7,  7,  7,  6,  6,  5,  4,  3,  1,  4,  5,  5,
+     6,  6,  7,  7,  8,  8,  8,  9,  9,  9, 10, 10, 11, 11, 11, 11,
+    11, 12, 11, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13,
+    13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+    13, 13, 13, 13, 13, 13, 13, 13, 13,
+};
+
+const u32 GF_AC4_DE_HCB_DIFF_1_CW[121] = {
+    0x001cf0, 0x001cbd, 0x001cbc, 0x001ccc, 0x001cb8, 0x001ccb, 0x001ccf, 0x001cc6, 0x001cca, 0x001cc9, 0x001cc8, 0x001cce, 0x001cc5, 0x001cd8, 0x001cc4, 0x001cdf,
+    0x001cd1, 0x001cd5, 0x001ce2, 0x001ce3, 0x000c21, 0x001cfc, 0x001cf1, 0x001cf2, 0x001cf6, 0x001cf4, 0x001cf7, 0x000c20, 0x000c24, 0x000c25, 0x000729, 0x000d1e,
+    0x000d1f, 0x000d59, 0x000d5b, 0x000d5f, 0x000e6d, 0x000e77, 0x00061b, 0x000613, 0x0006a8, 0x0006ae, 0x000730, 0x00030a, 0x00030c, 0x000355, 0x000396, 0x00016c,
+    0x0001a2, 0x0001bb, 0x0000d0, 0x0000dc, 0x00005a, 0x000069, 0x00006f, 0x000031, 0x000038, 0x000019, 0x00000a, 0x000004, 0x000000, 0x00000f, 0x00001d, 0x000017,
+    0x000036, 0x00002c, 0x00006b, 0x000060, 0x0000e4, 0x0000d4, 0x0000b7, 0x0001ba, 0x000187, 0x00016d, 0x000395, 0x00030b, 0x00073e, 0x000728, 0x0006a9, 0x00068d,
+    0x00068e, 0x000e7f, 0x000611, 0x000d5e, 0x000d5a, 0x000d58, 0x000d19, 0x000d18, 0x000c34, 0x000c35, 0x000e74, 0x001cfd, 0x001cf3, 0x001cf5, 0x001cec, 0x001ced,
+    0x001cea, 0x001ce7, 0x001ce5, 0x001ce6, 0x001ce4, 0x001cdd, 0x001ce1, 0x001ce0, 0x001cd4, 0x001cde, 0x001cd7, 0x001cdc, 0x001cd2, 0x001cd6, 0x001ccd, 0x001cd3,
+    0x001cd9, 0x001cbf, 0x001cbe, 0x001cd0, 0x001cbb, 0x001cba, 0x001cb9, 0x001cc7, 0x001ceb,
+};
+
+static u32 gf_ac4_huff_decode_diff(const u32 *cw, u32 code)
+{
+	u32 cb_idx, table_size = 0;
+	if (!cw) return 0;
+
+	if (cw == GF_AC4_DE_HCB_ABS_0_CW) {
+		table_size = GF_ARRAY_LENGTH(GF_AC4_DE_HCB_ABS_0_CW);
+	} else if (cw == GF_AC4_DE_HCB_DIFF_0_CW) {
+		table_size = GF_ARRAY_LENGTH(GF_AC4_DE_HCB_DIFF_0_CW);
+	} else if (cw == GF_AC4_DE_HCB_ABS_1_CW) {
+		table_size = GF_ARRAY_LENGTH(GF_AC4_DE_HCB_ABS_1_CW);
+	} else if (cw == GF_AC4_DE_HCB_DIFF_1_CW) {
+		table_size = GF_ARRAY_LENGTH(GF_AC4_DE_HCB_DIFF_1_CW);
+	} else {
+		return 0;
+	}
+
+	for (cb_idx = 0; cb_idx < table_size; cb_idx++) {
+		if (((u32) cw[cb_idx]) == code)
+			return cb_idx;
+	}
+	return 0;
+}
+
+static u32 gf_ac4_de_abs_huffman(u8 table_idx, u32 code)
+{
+	const u32 *hcb;
+	if (table_idx == 0) {
+		hcb = GF_AC4_DE_HCB_ABS_0_CW;
+	} else {
+		hcb = GF_AC4_DE_HCB_ABS_1_CW;
+	}
+	return gf_ac4_huff_decode_diff(hcb, code);
+}
+
+static u32 gf_ac4_de_diff_huffman(u8 table_idx, u32 code)
+{
+	const u32 *hcb;
+	if (table_idx == 0) {
+		hcb = GF_AC4_DE_HCB_DIFF_0_CW;
+	} else {
+		hcb = GF_AC4_DE_HCB_DIFF_1_CW;
+	}
+	return gf_ac4_huff_decode_diff(hcb, code);
+}
+
+static u32 gf_ac4_de_read_abs_huffman(GF_BitStream *bs, u8 table_idx)
+{
+	u32 i, code = 0, code_len = 0, table_size;
+	const u32 *hcb, *hcb_len;
+	if (table_idx == 0) {
+		hcb = GF_AC4_DE_HCB_ABS_0_CW;
+		hcb_len = GF_AC4_DE_HCB_ABS_0_LEN;
+		table_size = GF_ARRAY_LENGTH(GF_AC4_DE_HCB_ABS_0_CW);
+	} else {
+		hcb = GF_AC4_DE_HCB_ABS_1_CW;
+		hcb_len = GF_AC4_DE_HCB_ABS_1_LEN;
+		table_size = GF_ARRAY_LENGTH(GF_AC4_DE_HCB_ABS_1_CW);
+	}
+
+	while (gf_bs_available(bs)) {
+		code = (code << 1) | gf_bs_read_int(bs, 1);
+		code_len++;
+
+		for (i = 0; i < table_size; i++) {
+			if ((hcb_len[i] == code_len) && (hcb[i] == code))
+				return code;
+		}
+	}
+	return code;
+}
+
+static u32 gf_ac4_de_read_diff_huffman(GF_BitStream *bs, u8 table_idx)
+{
+	u32 i, code = 0, code_len = 0, table_size;
+	const u32 *hcb, *hcb_len;
+	if (table_idx == 0) {
+		hcb = GF_AC4_DE_HCB_DIFF_0_CW;
+		hcb_len = GF_AC4_DE_HCB_DIFF_0_LEN;
+		table_size = GF_ARRAY_LENGTH(GF_AC4_DE_HCB_DIFF_0_CW);
+	} else {
+		hcb = GF_AC4_DE_HCB_DIFF_1_CW;
+		hcb_len = GF_AC4_DE_HCB_DIFF_1_LEN;
+		table_size = GF_ARRAY_LENGTH(GF_AC4_DE_HCB_DIFF_1_CW);
+	}
+
+	while (gf_bs_available(bs)) {
+		code = (code << 1) | gf_bs_read_int(bs, 1);
+		code_len++;
+
+		for (i = 0; i < table_size; i++) {
+			if ((hcb_len[i] == code_len) && (hcb[i] == code))
+				return code;
+		}
+	}
+	return code;
+}
+
+static Bool gf_ac4_de_data(GF_BitStream *bs, u8 de_method, u8 de_nr_channels, u8 b_iframe, u8 b_de_simulcast)
+{
+	// ETSI TS 103 190-1 V1.4.1 (2025-07) 4.3.14.5.1 de_nr_bands - number of parameter bands
+	const u32 de_nr_bands = 8;
+	u32 de_keep_pos_flag, de_keep_data_flag, de_ms_proc_flag, ch, band;
+	u32 de_par_code, ref_val;
+	u32 de_par[4][8], de_par_prev[4][8];
+
+	if (de_nr_channels > 0) {
+		if ((de_method == 1 || de_method == 3) && de_nr_channels > 1) {
+			if (b_de_simulcast == 0) {
+				if (b_iframe) {
+					de_keep_pos_flag = 0;
+				} else {
+					de_keep_pos_flag = gf_bs_read_int_log(bs, 1, "de_keep_pos_flag");
+				}
+				if (de_keep_pos_flag == 0) {
+					gf_bs_read_int_log(bs, 5, "de_mix_coef1_idx");
+					if (de_nr_channels == 3) {
+						gf_bs_read_int_log(bs, 5, "de_mix_coef2_idx");
+					}
+				}
+			}
+		}
+		if (b_iframe) {
+			de_keep_data_flag = 0;
+		} else {
+			de_keep_data_flag = gf_bs_read_int_log(bs, 1, "de_keep_data_flag");
+		}
+		if (de_keep_data_flag == 0) {
+			if ((de_method == 0 || de_method == 2) && de_nr_channels == 2) {
+				de_ms_proc_flag = gf_bs_read_int_log(bs, 1, "de_ms_proc_flag");
+			} else {
+				de_ms_proc_flag = 0;
+			}
+
+			// skip the calculation of de_par and de_par_prev since they are not used in the bitstream parsing
+			for (ch = 0; ch < de_nr_channels - de_ms_proc_flag; ch++) {
+				if (b_iframe != 0 && ch == 0) {
+					de_par_code = gf_ac4_de_read_abs_huffman(bs, de_method % 2);
+
+					de_par[0][0] = gf_ac4_de_abs_huffman(de_method % 2, de_par_code);
+					ref_val = de_par[0][0];
+					de_par_prev[0][0] = de_par[0][0];
+
+					for (band = 1; band < de_nr_bands; band++) {
+						de_par_code = gf_ac4_de_read_diff_huffman(bs, de_method % 2);
+
+						de_par[0][band] = ref_val + gf_ac4_de_diff_huffman(de_method % 2, de_par_code);
+						ref_val = de_par[0][band];
+						de_par_prev[0][band] = de_par[0][band];
+					}
+				} else {
+					for (band = 0; band < de_nr_bands; band++) {
+						if (b_iframe) {
+							de_par_code = gf_ac4_de_read_diff_huffman(bs, de_method % 2);
+
+							de_par[ch][band] = ref_val + gf_ac4_de_diff_huffman(de_method % 2, de_par_code);
+							ref_val = de_par[0][band];
+						}
+						else {
+							de_par_code = gf_ac4_de_read_diff_huffman(bs, de_method % 2);
+
+							de_par[ch][band] = de_par_prev[ch][band] + gf_ac4_de_diff_huffman(de_method % 2,
+							de_par_code);
+						}
+						de_par_prev[ch][band] = de_par[ch][band];
+					}
+				}
+				ref_val = de_par[ch][0];
+			}
+
+			if (de_method >= 2) {
+				gf_bs_read_int_log(bs, 5, "de_signal_contribution");
+			}
+		}
+	}
+	return GF_TRUE;
+}
+
+static Bool gf_ac4_dialog_enhancement(GF_BitStream *bs, GF_AC4SubStream *substream, u8 b_iframe)
+{
+	// this is the dialog_enhancement() function in ETSI TS 103 190-1 V1.4.1 (2025-07) 4.2.14.11
+	u8 de_nr_channels;
+
+	substream->b_de_data_present = gf_bs_read_int_log(bs, 1, "b_de_data_present");
+	if (substream->b_de_data_present) {
+		if (b_iframe) {
+			gf_ac4_de_config(bs, substream);
+		}
+		else {
+			if (gf_bs_read_int_log(bs, 1, "b_de_config_flag")) {
+				gf_ac4_de_config(bs, substream);
+			}
+		}
+
+		// ETSI TS 103 190-1 V1.4.1 (2025-07) Table 171
+		switch (substream->de_channel_config) {
+			case 0:
+				de_nr_channels = 1;
+				break;
+			case 1:
+				de_nr_channels = 2;
+				break;
+			case 2:
+				de_nr_channels = 1;
+				break;
+			case 3:
+				de_nr_channels = 2;
+				break;
+			case 4:
+				de_nr_channels = 1;
+				break;
+			case 5:
+				de_nr_channels = 2;
+				break;
+			case 6:
+				de_nr_channels = 2;
+				break;
+			case 7:
+				de_nr_channels = 3;
+				break;
+			default:
+				// reserved
+				return GF_FALSE;
+		}
+
+		gf_ac4_de_data(bs, substream->de_method, de_nr_channels, b_iframe, 0);
+		if (substream->ch_mode == 13 || substream->ch_mode == 14) {
+			if (gf_bs_read_int_log(bs, 1, "b_de_simulcast")) {
+				gf_ac4_de_data(bs, substream->de_method, de_nr_channels, b_iframe, 1);
+			}
+		}
+	}
+	return GF_TRUE;
+}
+
+static Bool gf_ac4_channel_mode_contains_Lfe(u32 ch_mode)
+{
+	switch(ch_mode) {
+		case 4:
+		case 6:
+		case 8:
+		case 10:
+		case 12:
+		case 14:
+		case 15:
+			return GF_TRUE;
+		default:
+			return GF_FALSE;
+	}
+	return GF_FALSE;
+}
+
+static Bool gf_ac4_further_loudness_info(GF_BitStream *bs, u8 sus_ver, u8 b_presentation_ldn)
+{
+	u32 loudness_version, prgmbndy_bit, e_bits_size;
+
+	if (b_presentation_ldn || sus_ver == 0) {
+		loudness_version = gf_bs_read_int_log(bs, 2, "loudness_version");
+		if (loudness_version == 3) {
+			loudness_version += gf_bs_read_int_log(bs, 4, "extended_loudness_version");
+		}
+
+		if (gf_bs_read_int_log(bs, 4, "loud_prac_type") != 0) {
+			if (gf_bs_read_int_log(bs, 1, "b_loudcorr_dialgate")) {
+				gf_bs_read_int_log(bs, 3, "dialgate_prac_type");
+			}
+			gf_bs_read_int_log(bs, 1, "b_loudcorr_type");
+		}
+	} else {
+		gf_bs_read_int_log(bs, 1, "b_loudcorr_dialgate");
+	}
+	if (gf_bs_read_int_log(bs, 1, "b_loudrelgat")) {
+		gf_bs_read_int_log(bs, 11, "loudrelgat");
+	}
+	if (gf_bs_read_int_log(bs, 1, "b_loudspchgat")) {
+		gf_bs_read_int_log(bs, 11, "loudspchgat");
+		gf_bs_read_int_log(bs, 3, "dialgate_prac_type");
+	}
+
+	if (gf_bs_read_int_log(bs, 1, "b_loudstrm3s")) {
+		gf_bs_read_int_log(bs, 11, "loudstrm3s");
+	}
+	if (gf_bs_read_int_log(bs, 1, "b_max_loudstrm3s")) {
+		gf_bs_read_int_log(bs, 11, "max_loudstrm3s");
+	}
+	if (gf_bs_read_int_log(bs, 1, "b_truepk")) {
+		gf_bs_read_int_log(bs, 11, "truepk");
+	}
+	if (gf_bs_read_int_log(bs, 1, "b_max_truepk")) {
+		gf_bs_read_int_log(bs, 11, "max_truepk");
+	}
+	if (b_presentation_ldn || sus_ver == 0) {
+		if (gf_bs_read_int_log(bs, 1, "b_prgmbndy")) {
+			// prgmbndy = 1;
+			prgmbndy_bit = 0;
+			while (prgmbndy_bit == 0) {
+				// prgmbndy <<= 1;
+				prgmbndy_bit = gf_bs_read_int_log(bs, 1, "prgmbndy_bit");
+			}
+			gf_bs_read_int_log(bs, 1, "b_end_or_start");
+			if (gf_bs_read_int_log(bs, 1, "b_prgmbndy_offset")) {
+				gf_bs_read_int_log(bs, 11, "prgmbndy_offset");
+			}
+		}
+	}
+	if (gf_bs_read_int_log(bs, 1, "b_lra")) {
+		gf_bs_read_int_log(bs, 10, "lra");
+		gf_bs_read_int_log(bs, 3, "lra_prac_type");
+	}
+	if (gf_bs_read_int_log(bs, 1, "b_loudmntry")) {
+		gf_bs_read_int_log(bs, 11, "loudmntry");
+	}
+	if (gf_bs_read_int_log(bs, 1, "b_max_loudmntry")) {
+		gf_bs_read_int_log(bs, 11, "max_loudmntry");
+	}
+
+#define SKIP_EXT {\
+			while (!gf_bs_is_align(bs)) {\
+				gf_bs_read_int_log(bs, 1, "extension_bit");\
+				e_bits_size--;\
+			}\
+			u32 remain = (e_bits_size % 8);\
+			gf_bs_skip_bytes(bs, e_bits_size - remain);\
+			gf_bs_read_int(bs, remain);\
+		}
+
+	if (sus_ver >= 1) {
+		if (gf_bs_read_int_log(bs, 1, "b_rtllcomp")) {
+			gf_bs_read_int_log(bs, 8, "rtll_comp");
+		}
+
+		if (gf_bs_read_int_log(bs, 1, "b_extension")) {
+			e_bits_size = gf_bs_read_int_log(bs, 5, "e_bits_size");
+			if (e_bits_size == 31) {
+				e_bits_size += gf_ac4_variable_bits(bs, 4);
+			}
+			SKIP_EXT
+		}
+	} else {
+		if (gf_bs_read_int_log(bs, 1, "b_extension")) {
+			e_bits_size = gf_bs_read_int_log(bs, 5, "e_bits_size");
+			if (e_bits_size == 31) {
+				e_bits_size += gf_ac4_variable_bits(bs, 4);
+			}
+			if (gf_bs_read_int_log(bs, 1, "b_rtllcomp")) {
+				gf_bs_read_int_log(bs, 8, "rtll_comp");
+				if (e_bits_size<9) return GF_FALSE;
+				e_bits_size-=9;
+				SKIP_EXT
+			} else {
+				if (e_bits_size<1) return GF_FALSE;
+				e_bits_size-=1;
+				SKIP_EXT
+			}
+		}
+	}
+	if (gf_bs_is_overflow(bs))
+		return GF_FALSE;
+	return GF_TRUE;
+}
+
+static Bool gf_ac4_basic_metadata(GF_BitStream *bs, GF_AC4SubStream *substream)
+{
+	u8 sus_ver = substream->sus_ver;
+
+	if (sus_ver == 0) {
+		gf_bs_read_int_log(bs, 7, "dialnorm_bits");
+	}
+	if (gf_bs_read_int_log(bs, 1, "b_more_basic_metadata")) {
+		if (sus_ver == 0) {
+			if (gf_bs_read_int_log(bs, 1, "b_further_loudness_info")) {
+				gf_ac4_further_loudness_info(bs, sus_ver, 0);
+			}
+		} else {
+			if (gf_bs_read_int_log(bs, 1, "b_substream_loudness_info")) {
+				gf_bs_read_int_log(bs, 8, "substream_loudness_bits");
+				if (gf_bs_read_int_log(bs, 1, "b_further_substream_loudness_info")) {
+					gf_ac4_further_loudness_info(bs, sus_ver, 0);
+				}
+			}
+		}
+
+		// the relation butween ch_mode and channel mode is in ETSI TS 103 190-2 V1.3.1 (2025-07) Table 56
+		if (substream->ch_mode == 1) { // == stereo
+			if (gf_bs_read_int_log(bs, 1, "b_prev_dmx_info")) {
+				gf_bs_read_int_log(bs, 3, "pre_dmixtyp_2ch");
+				gf_bs_read_int_log(bs, 2, "phase90_info_2ch");
+			}
+		}
+		if (substream->ch_mode > 1) { // > stereo
+			if (sus_ver == 0) {
+				if (gf_bs_read_int_log(bs, 1, "b_stereo_dmx_coeff")) {
+					gf_bs_read_int_log(bs, 3, "loro_centre_mixgain");
+					gf_bs_read_int_log(bs, 3, "loro_surround_mixgain");
+
+					if (gf_bs_read_int_log(bs, 1, "b_loro_dmx_loud_corr")) {
+						gf_bs_read_int_log(bs, 5, "loro_dmx_loud_corr");
+					}
+
+					if (gf_bs_read_int_log(bs, 1, "b_ltrt_mixinfo")) {
+						gf_bs_read_int_log(bs, 3, "ltrt_centre_mixgain");
+						gf_bs_read_int_log(bs, 3, "ltrt_surround_mixgain");
+					}
+
+					if (gf_bs_read_int_log(bs, 1, "b_ltrt_dmx_loud_corr")) {
+						gf_bs_read_int_log(bs, 5, "ltrt_dmx_loud_corr");
+					}
+
+					if (gf_ac4_channel_mode_contains_Lfe(substream->ch_mode)) {
+						if (gf_bs_read_int_log(bs, 1, "b_lfe_mixinfo")) {
+							gf_bs_read_int_log(bs, 5, "lfe_mixgain");
+						}
+					}
+					gf_bs_read_int_log(bs, 2, "preferred_dmx_method");
+				}
+			}
+			if (substream->ch_mode == 3 || substream->ch_mode == 4) { // == 5_X
+				if (gf_bs_read_int_log(bs, 1, "b_predmixtyp_5ch")) {
+					gf_bs_read_int_log(bs, 3, "pre_dmixtyp_5ch");
+				}
+				if (gf_bs_read_int_log(bs, 1, "b_preupmixtyp_5ch")) {
+					gf_bs_read_int_log(bs, 4, "pre_upmixtyp_5ch");
+				}
+			}
+			// 7_X does not include 7.0.4 and 7.1.4 based on section 6.2.3.1
+			if (substream->ch_mode >= 5 && substream->ch_mode <= 10) { // == 7_X
+				if (gf_bs_read_int_log(bs, 1, "b_upmixtyp_7ch")) {
+					if (substream->ch_mode == 5) { // 3/4/0
+						gf_bs_read_int_log(bs, 2, "pre_upmixtyp_3_4");
+					} else {
+						if (substream->ch_mode == 9) { // 3/2/2
+							gf_bs_read_int_log(bs, 1, "pre_upmixtyp_3_2_2");
+						}
+					}
+				}
+			}
+			gf_bs_read_int_log(bs, 2, "phase90_info_mc");
+			gf_bs_read_int_log(bs, 1, "b_surround_attenuation_known");
+			gf_bs_read_int_log(bs, 1, "b_lfe_attenuation_known");
+		}
+		if (gf_bs_read_int_log(bs, 1, "b_dc_blocking")) {
+			gf_bs_read_int_log(bs, 1, "dc_block_on");
+		}
+	}
+	return GF_TRUE;
+}
+
+static Bool gf_ac4_extended_metadata(GF_BitStream *bs, GF_AC4SubStream *substream, GF_AC4PresentationV1 *presentation)
+{
+	u8 b_dialog = 0;
+	u32 ch_mode = substream->ch_mode;
+	u8 b_associated = 0;
+
+	// ETSI TS 103 190-1 V1.4.1 (2025-07) 4.3.12.4.1
+	if (presentation->presentation_config == 2 || presentation->presentation_config == 3 || presentation->presentation_config == 4) {
+		b_associated = 1;
+	}
+
+	if (substream->sus_ver >= 1) {
+		b_dialog = gf_bs_read_int_log(bs, 1, "b_dialog");
+	} else {
+		if (b_associated) {
+			if (gf_bs_read_int_log(bs, 1, "b_scale_main")) {
+				gf_bs_read_int_log(bs, 8, "scale_main");
+			}
+			if (gf_bs_read_int_log(bs, 1, "b_scale_main_centre")) {
+				gf_bs_read_int_log(bs, 8, "scale_main_centre");
+			}
+			if (gf_bs_read_int_log(bs, 1, "b_scale_main_front")) {
+				gf_bs_read_int_log(bs, 8, "scale_main_front");
+			}
+			if (ch_mode == 0) { // mono
+				gf_bs_read_int_log(bs, 8, "pan_associated");
+			}
+		}
+	}
+
+	if (b_dialog) {
+		substream->b_dialog_max_gain = gf_bs_read_int_log(bs, 1, "b_dialog_max_gain");
+		if (substream->b_dialog_max_gain) {
+			gf_bs_read_int_log(bs, 2, "dialog_max_gain");
+		}
+		if (gf_bs_read_int_log(bs, 1, "b_pan_dialog_present")) {
+			if (ch_mode == 0) { // mono
+				gf_bs_read_int_log(bs, 8, "pan_dialog");
+			} else {
+				gf_bs_read_int_log(bs, 8, "pan_dialog[0]");
+				gf_bs_read_int_log(bs, 8, "pan_dialog[1]");
+				gf_bs_read_int_log(bs, 2, "pan_signal_selector");
+			}
+		}
+	}
+
+	if (gf_bs_read_int_log(bs, 1, "b_channels_classifier")) {
+		// channel_mode_contains_c()
+		if (ch_mode == 0 || (ch_mode >= 2 && ch_mode <= 15)) {
+			if (gf_bs_read_int_log(bs, 1, "b_c_active")) {
+				gf_bs_read_int_log(bs, 1, "b_c_has_dialog");
+			}
+		}
+		// channel_mode_contains_lr()
+		if (ch_mode >= 1 && ch_mode <= 15) {
+			if (gf_bs_read_int_log(bs, 1, "b_l_active")) {
+				gf_bs_read_int_log(bs, 1, "b_l_has_dialog");
+			}
+			if (gf_bs_read_int_log(bs, 1, "b_r_active")) {
+				gf_bs_read_int_log(bs, 1, "b_r_has_dialog");
+			}
+		}
+		// channel_mode_contains_LsRs()
+		if (ch_mode >= 3 && ch_mode <= 15) {
+			gf_bs_read_int_log(bs, 1, "b_ls_active");
+			gf_bs_read_int_log(bs, 1, "b_rs_active");
+		}
+		// channel_mode_contains_LbRb()
+		if (ch_mode == 5 || ch_mode == 6 || (ch_mode >= 11 && ch_mode <= 15)) {
+			gf_bs_read_int_log(bs, 1, "b_lb_active");
+			gf_bs_read_int_log(bs, 1, "b_rb_active");
+		}
+		// channel_mode_contains_LwRw()
+		if (ch_mode == 7 || ch_mode == 8 || ch_mode == 15) {
+			gf_bs_read_int_log(bs, 1, "b_lw_active");
+			gf_bs_read_int_log(bs, 1, "b_rw_active");
+		}
+		//channel_mode_contains_TflTfr ()
+		if (ch_mode == 9 || ch_mode == 10) {
+			gf_bs_read_int_log(bs, 1, "b_tfl_active");
+			gf_bs_read_int_log(bs, 1, "b_tfr_active");
+		}
+		// channel_mode_contains_Lfe()
+		if (gf_ac4_channel_mode_contains_Lfe(ch_mode)) {
+			gf_bs_read_int_log(bs, 1, "b_lfe_active");
+		}
+	}
+	if (gf_bs_read_int_log(bs, 1, "b_event_probability")) {
+		gf_bs_read_int_log(bs, 4, "event_probability");
+	}
+	return GF_TRUE;
+}
+
+static Bool gf_ac4_dialog_enhancement_info(GF_BitStream *bs, GF_AC4SubStream *substream)
+{
+	// this is the dialog_enhancement_info() function in Dolby AC-4 Streams Within the ISO Base Media File Format Guidelines for multiplexers v1.0 section 7.2.2
+	u8 dei_version;
+	u32 dei_drc_offset_code;
+
+	dei_version = gf_bs_read_int_log(bs, 2, "dei_version");
+	if (dei_version == 0x0) {
+		/* Dialogue Enhancement Gain */
+		substream->dei_dialog_gain_code_present = gf_bs_read_int_log(bs, 1, "dei_dialog_gain_code_present");
+		if (substream->dei_dialog_gain_code_present == 0x1) {
+			substream->dei_dialog_gain_code = gf_bs_read_int_log(bs, 6, "dei_dialog_gain_code");
+
+			substream->dei_prevent_de_processing = 1;
+		}
+		else {
+			substream->dei_prevent_de_processing = gf_bs_read_int_log(bs, 1, "dei_prevent_de_processing");
+		}
+		if (1 == substream->dei_prevent_de_processing) {
+			/* DRC Loudness Offset */
+			if (substream->dei_dialog_gain_code_present != 0x0) {
+				dei_drc_offset_code = gf_bs_read_int_log(bs, 4, "dei_drc_offset_code");
+				//unused : dei_drc_offset_value = (dei_drc_offset_code - 6) / 2; // [dB]; range: -3dB .. +4 dB, 0.5 dB steps
+				if (dei_drc_offset_code == 0xf) {
+					/* unused u32 dei_drc_offset_ext =*/ gf_bs_read_int_log(bs, 4, "dei_drc_offset_ext");
+					//unused : dei_drc_offset_value = dei_drc_offset_ext + 5; // [dB]; range: +5dB .. +20 dB, 1 dB steps
+				}
+			}
+			else {
+				//unused : dei_drc_offset_value = 0; // 0 dB
+			}
+
+			/* Dialogue Enhancement Group ID */
+			if (gf_bs_read_int_log(bs, 1, "dei_group_id_present") != 0) {
+				gf_bs_read_int_log(bs, 2, "dei_group_id_minus1");
+			}
+			else {
+				// dei_group_id = 0;
+			}
+			/* Content Properties */
+			if (gf_bs_read_int_log(bs, 1, "dei_dialog_is_separated") != 0) {
+				gf_bs_read_int_log(bs, 1, "dei_main_contains_dialog");
+			}
+		}
+	}
+	return GF_TRUE;
+}
+
+static Bool gf_ac4_emdf_payloads_substream(GF_BitStream *bs, GF_AC4SubStream *substream)
+{
+	u32 emdf_payload_id, emdf_payload_size, remaining_bits, i;
+	u8 b_smpoffst = 0, b_payload_frame_aligned = 0;
+	u64 pos;
+
+	emdf_payload_id = gf_bs_read_int_log(bs, 5, "emdf_payload_id");
+	while (gf_bs_available(bs) && emdf_payload_id != 0) {
+		if (emdf_payload_id == 31) {
+			emdf_payload_id += gf_ac4_variable_bits(bs, 5);
+		}
+
+		// emdf_payload_config
+		b_smpoffst = gf_bs_read_int_log(bs, 1, "b_smpoffst");
+		if (b_smpoffst) {
+			gf_ac4_variable_bits(bs, 11); // smpoffst
+		}
+		if (gf_bs_read_int_log(bs, 1, "b_duration")) {
+			gf_ac4_variable_bits(bs, 11); // duration
+		}
+		if (gf_bs_read_int_log(bs, 1, "b_groupid")) {
+			gf_ac4_variable_bits(bs, 2); // groupid
+		}
+		if (gf_bs_read_int_log(bs, 1, "b_codecdata")) {
+			gf_bs_read_int_log(bs, 8, "codecdata");
+		}
+		if (!gf_bs_read_int_log(bs, 1, "b_discard_unknown_payload")) {
+			if (b_smpoffst == 0) {
+				b_payload_frame_aligned = gf_bs_read_int_log(bs, 1, "b_payload_frame_aligned");
+				if (b_payload_frame_aligned) {
+					gf_bs_read_int_log(bs, 1, "b_create_duplicate");
+					gf_bs_read_int_log(bs, 1, "b_remove_duplicate");
+				}
+			}
+			if (b_smpoffst == 1 || b_payload_frame_aligned == 1) {
+				gf_bs_read_int_log(bs, 5, "priority");
+				gf_bs_read_int_log(bs, 2, "proc_allowed");
+			}
+		}
+
+		emdf_payload_size = gf_ac4_variable_bits(bs, 8);
+		if (gf_bs_available(bs) < emdf_payload_size * 8) {
+			// not enough bits for the payload, skip the rest of the payloads
+			break;
+		}
+
+		pos = gf_bs_get_bit_offset(bs);
+
+		switch(emdf_payload_id) {
+			case 0x14:
+				gf_ac4_dialog_enhancement_info(bs, substream);
+				break;
+			default:
+				// skip other payload
+				break;
+		}
+
+		remaining_bits = emdf_payload_size * 8 - (gf_bs_get_bit_offset(bs) - pos);
+		gf_bs_read_int(bs, remaining_bits % 8); // skip remaining bits in the current byte
+		for (i = 0; i < remaining_bits / 8; i++) {
+			gf_bs_read_int(bs, 8);
+		}
+
+		emdf_payload_id = gf_bs_read_int_log(bs, 5, "emdf_payload_id");
+	}
+	gf_bs_align(bs);
+
+	return GF_TRUE;
+}
+
+static Bool gf_ac4_ext_prec_pos(GF_BitStream *bs)
+{
+	u8 ext_prec_pos_presence_0, ext_prec_pos_presence_1, ext_prec_pos_presence_2;
+
+	ext_prec_pos_presence_0 = gf_bs_read_int_log(bs, 1, "ext_prec_pos_presence_0");
+	ext_prec_pos_presence_1 = gf_bs_read_int_log(bs, 1, "ext_prec_pos_presence_1");
+	ext_prec_pos_presence_2 = gf_bs_read_int_log(bs, 1, "ext_prec_pos_presence_2");
+
+	if (ext_prec_pos_presence_2) {
+		gf_bs_read_int_log(bs, 2, "ext_prec_pos3D_X");
+	}
+	if (ext_prec_pos_presence_1) {
+		gf_bs_read_int_log(bs, 2, "ext_prec_pos3D_Y");
+	}
+	if (ext_prec_pos_presence_0) {
+		gf_bs_read_int_log(bs, 2, "ext_prec_pos3D_Z");
+	}
+
+	return GF_TRUE;
+}
+
+static Bool gf_ac4_ext_prec_alt_pos(GF_BitStream *bs, u32 n_objs, u8 b_keep, u32 *obj_type, u32 *b_lfe)
+{
+	u32 obj;
+	if (b_keep == 0) {
+		for (obj = 0; obj < n_objs; obj++) {
+			if ((obj_type[obj] == GF_AC4_OBJ_TYPE_DYN) && (b_lfe[obj] == 0)) {
+				if (gf_bs_read_int_log(bs, 1, "b_ext_prec_alt_pos")) {
+					gf_ac4_ext_prec_pos(bs);
+				}
+			}
+		}
+	}
+	return GF_TRUE;
+}
+
+static Bool gf_ac4_object_basic_info(GF_BitStream *bs)
+{
+	u8 basic_info_md, object_gain_code;
+
+	if (gf_bs_read_int_log(bs, 1, "b_default_basic_info_md") == 0) {
+		basic_info_md = gf_bs_read_int_log(bs, 1, "basic_info_md");
+		if (basic_info_md) {
+			basic_info_md = (basic_info_md << 1) + gf_bs_read_int_log(bs, 1, "basic_info_md");
+		}
+		if (basic_info_md == 0b0 || basic_info_md == 0b10) {
+			object_gain_code = gf_bs_read_int_log(bs, 1, "object_gain_code");
+			if (object_gain_code) {
+				object_gain_code = (object_gain_code << 1) + gf_bs_read_int_log(bs, 1, "object_gain_code");
+			}
+			if (object_gain_code == 0b0) {
+				gf_bs_read_int_log(bs, 6, "object_gain_value");
+			}
+		}
+		if (basic_info_md == 0b10 || basic_info_md == 0b11) {
+			gf_bs_read_int_log(bs, 5, "object_priority_code");
+		}
+	}
+	return GF_TRUE;
+}
+
+static Bool gf_ac4_object_render_info(GF_BitStream *bs, u32 object_render_info_status, u8 b_no_delta)
+{
+	u8 b_obj_render_otherprops_present, b_obj_render_zone_present, b_obj_render_position_present;
+	u8 b_diff_pos_coding, group_other_mask, object_div_mode;
+	u8 group_zone_flag_0, group_zone_flag_1, group_zone_flag_2;
+
+	if (object_render_info_status == 1) { // ALL_NEW
+		b_obj_render_otherprops_present = 1;
+		b_obj_render_zone_present = 1;
+		b_obj_render_position_present = 1;
+	}
+	else {
+		/* object_render_info_mask section */
+		b_obj_render_otherprops_present = gf_bs_read_int_log(bs, 5, "b_obj_render_otherprops_present");
+		b_obj_render_zone_present = gf_bs_read_int_log(bs, 5, "b_obj_render_zone_present");
+		b_obj_render_position_present = gf_bs_read_int_log(bs, 5, "b_obj_render_position_present");
+	}
+	if (b_obj_render_position_present) {
+		if (b_no_delta) {
+			b_diff_pos_coding = 0;
+		} else {
+			b_diff_pos_coding = gf_bs_read_int_log(bs, 1, "b_diff_pos_coding");
+		}
+		if (b_diff_pos_coding) {
+			gf_bs_read_int_log(bs, 3, "diff_pos3D_X");
+			gf_bs_read_int_log(bs, 3, "diff_pos3D_Y");
+			gf_bs_read_int_log(bs, 3, "diff_pos3D_Z");
+		} else {
+			gf_bs_read_int_log(bs, 6, "pos3D_X");
+			gf_bs_read_int_log(bs, 6, "pos3D_Y");
+			gf_bs_read_int_log(bs, 1, "pos3D_Z_sign");
+			gf_bs_read_int_log(bs, 4, "pos3D_Z");
+		}
+	}
+	if (b_obj_render_zone_present) {
+		if (gf_bs_read_int_log(bs, 1, "b_grouped_zone_defaults") == 0) {
+			group_zone_flag_0 = gf_bs_read_int_log(bs, 1, "group_zone_flag_0");
+			group_zone_flag_1 = gf_bs_read_int_log(bs, 1, "group_zone_flag_1");
+			group_zone_flag_2 = gf_bs_read_int_log(bs, 1, "group_zone_flag_2");
+
+			if (group_zone_flag_2) {
+				gf_bs_read_int_log(bs, 3, "zone_mask");
+			}
+			if (group_zone_flag_1) {
+				// b_enable_elevation = 0;
+			}
+			if (group_zone_flag_0) {
+				// b_object_snap = 1;
+			}
+		}
+	}
+	if (b_obj_render_otherprops_present) {
+		if (gf_bs_read_int_log(bs, 1, "b_grouped_other_defaults") == 0) {
+			group_other_mask = gf_bs_read_int_log(bs, 4, "group_other_mask");
+			if (group_other_mask & 0b0001) {
+				if (gf_bs_read_int_log(bs, 1, "object_width_mode") == 0) {
+					gf_bs_read_int_log(bs, 5, "object_width_code");
+				} else {
+					gf_bs_read_int_log(bs, 5, "object_width_X_code");
+					gf_bs_read_int_log(bs, 5, "object_width_Y_code");
+					gf_bs_read_int_log(bs, 5, "object_width_Z_code");
+				}
+			}
+		if (group_other_mask & 0b0010) {
+			gf_bs_read_int_log(bs, 3, "object_screen_factor_code");
+			gf_bs_read_int_log(bs, 2, "object_depth_factor");
+		} else {
+			// object_screen_factor_code = 0;
+		}
+		if (group_other_mask & 0b0100) {
+			if (gf_bs_read_int_log(bs, 1, "b_obj_at_infinity")) {
+			// obj_distance = inf;
+			} else {
+				gf_bs_read_int_log(bs, 4, "obj_distance_factor_code");
+			}
+		}
+			if (group_other_mask & 0b1000) {
+				object_div_mode = gf_bs_read_int_log(bs, 2, "object_div_mode");
+				if (object_div_mode == 0b00) {
+					gf_bs_read_int_log(bs, 2, "object_div_table");
+				}
+				else {
+					if (object_div_mode & 0b10) {
+						gf_bs_read_int_log(bs, 6, "object_div_code");
+					}
+				}
+			}
+		}
+	}
+	return GF_TRUE;
+}
+
+static Bool gf_ac4_object_info_block(GF_BitStream *bs, u8 b_no_delta, u8 b_dynamic_object)
+{
+	u8 b_object_not_active, object_basic_info_status, object_render_info_status;
+	u32 atd_size, i;
+
+	b_object_not_active = gf_bs_read_int_log(bs, 1, "b_object_not_active");
+	if (b_object_not_active) {
+		object_basic_info_status = 0; // DEFAULT;
+	} else {
+		if (b_no_delta) {
+		object_basic_info_status = 1; // ALL_NEW;
+		} else {
+			if (gf_bs_read_int_log(bs, 1, "b_basic_info_reuse")) {
+				object_basic_info_status = 2; // REUSE;
+			} else {
+				object_basic_info_status = 1; // ALL_NEW;
+			}
+		}
+	}
+
+	if (object_basic_info_status == 1) { // ALL_NEW;
+		gf_ac4_object_basic_info(bs);
+	}
+	if (b_object_not_active) {
+		object_render_info_status = 0; // DEFAULT;
+	} else {
+		if (b_dynamic_object) {
+			if (b_no_delta) {
+				object_render_info_status = 1; // ALL_NEW;
+			} else {
+				if (gf_bs_read_int_log(bs, 1, "b_render_info_reuse")) {
+					object_render_info_status = 2; // REUSE;
+				} else {
+					if (gf_bs_read_int_log(bs, 1, "b_render_info_partial_reuse")) {
+						object_render_info_status = 3; // PART_REUSE;
+					} else {
+						object_render_info_status = 1; // ALL_NEW;
+					}
+				}
+			}
+		}
+		else {
+			object_render_info_status = 0; // DEFAULT;
+		}
+	}
+	if (object_render_info_status == 1 || object_render_info_status == 3) { // ALL_NEW or PART_REUSE
+		gf_ac4_object_render_info(bs, object_render_info_status, b_no_delta);
+	}
+	if (gf_bs_read_int_log(bs, 1, "b_add_table_data")) {
+		atd_size = gf_bs_read_int_log(bs, 4, "add_table_data_size_minus1") + 1;
+
+		// skip the parser for add_per_object_md()
+		// used_bits = add_per_object_md(b_dynamic_object, b_object_not_active);
+		// remain_bits = 8 * atd_size - used_bits;
+
+		for (i = 0; i < atd_size; i++) {
+			gf_bs_read_int_log(bs, 8, "add_table_data");
+		}
+	}
+	return GF_TRUE;
+}
+
+static Bool gf_ac4_oamd_dyndata_single(GF_BitStream *bs, GF_AC4SubStream *substream, GF_AC4PresentationV1 *presentation)
+{
+	u32 i, b, n_alt_data_sets, s, n_data_points, dp, skip_bits;
+	u8 b_dynamic_object, b_keep;
+
+	u32 n_objs = substream->n_objs;
+	u32 n_blocks = 0; // should be num_obj_info_blocks
+	u8 b_iframe = substream->b_audio_ndot || substream->b_pres_ndot || substream->b_oamd_ndot;
+	u32 *obj_type = substream->obj_types;
+	u32 *b_lfe = substream->b_lfes;
+
+	for (i = 0; i < n_objs; i++) {
+		if (obj_type[i] == GF_AC4_OBJ_TYPE_DYN && b_lfe[i] == 0) {
+			b_dynamic_object = 1;
+		} else {
+			b_dynamic_object = 0;
+		}
+		for (b = 0; b < n_blocks; b++) {
+			gf_ac4_object_info_block(bs, (b_iframe != 0) && (b == 0), b_dynamic_object);
+		}
+	}
+	if (presentation->b_alternative) {
+		gf_bs_read_int_log(bs, 1, "b_ducking_disabled");
+		if (gf_bs_read_int_log(bs, 2, "object_sound_category") == 3) {
+			gf_ac4_variable_bits(bs, 2); // object_sound_category +=
+		}
+		n_alt_data_sets = gf_bs_read_int_log(bs, 2, "n_alt_data_sets");
+		if (n_alt_data_sets == 3) {
+			n_alt_data_sets += gf_ac4_variable_bits(bs, 2);
+			if (n_alt_data_sets > 256) n_alt_data_sets = 256;
+		}
+		for (s = 0; s < n_alt_data_sets; s++) {
+			b_keep = gf_bs_read_int_log(bs, 1, "b_keep");
+			if (b_keep == 0) {
+				n_data_points = n_objs;
+				if (obj_type[0] == GF_AC4_OBJ_TYPE_ISF) {
+					n_data_points = 1;
+				} else {
+					if (gf_bs_read_int_log(bs, 1, "b_common_data")) {
+						n_data_points = 1;
+					}
+				}
+				for (dp = 0; dp < n_data_points; dp++) {
+					if (obj_type[dp] == GF_AC4_OBJ_TYPE_BED || obj_type[dp] == GF_AC4_OBJ_TYPE_ISF) {
+						if (gf_bs_read_int_log(bs, 1, "b_alt_gain")) {
+							gf_bs_read_int_log(bs, 6, "alt_obj_gain");
+						}
+					} else {
+						if (obj_type[dp] == GF_AC4_OBJ_TYPE_DYN) {
+							if (gf_bs_read_int_log(bs, 1, "b_alt_gain")) {
+								gf_bs_read_int_log(bs, 6, "alt_obj_gain");
+							}
+							if (b_lfe[dp] == 0) {
+								if (gf_bs_read_int_log(bs, 1, "b_alt_position")) {
+									gf_bs_read_int_log(bs, 6, "alt_pos3D_X");
+									gf_bs_read_int_log(bs, 6, "alt_pos3D_Y");
+									gf_bs_read_int_log(bs, 1, "alt_pos3D_Z_sign");
+									gf_bs_read_int_log(bs, 4, "alt_pos3D_Z");
+								}
+							}
+						}
+					}
+				}
+			}
+			if (gf_bs_read_int_log(bs, 1, "b_additional_data")) {
+				skip_bits = (gf_ac4_variable_bits(bs, 2) + 1) * 8;
+				skip_bits = skip_bits - gf_ac4_ext_prec_alt_pos(bs, n_objs, b_keep, obj_type, b_lfe);
+				for (i = 0; i < skip_bits; i++) {
+					gf_bs_read_int_log(bs, 1, "skip_data");
+					if (gf_bs_is_overflow(bs)) return GF_FALSE;
+				}
+			}
+			if (gf_bs_is_overflow(bs)) return GF_FALSE;
+		}
+	}
+	return GF_TRUE;
+}
+
+static Bool gf_ac4_metadata(GF_BitStream *bs, GF_AC4SubStream *substream, GF_AC4PresentationV1 *presentation)
+{
+	u8 b_iframe = substream->b_audio_ndot;
+
+	gf_ac4_basic_metadata(bs, substream);
+	gf_ac4_extended_metadata(bs, substream, presentation);
+	if (presentation->b_alternative && substream->b_ajoc == 0) {
+		gf_ac4_oamd_dyndata_single(bs, substream, presentation);
+	}
+
+	gf_bs_read_int_log(bs, 7, "tools_metadata_size_value");
+	if (gf_bs_read_int_log(bs, 1, "b_more_bits")) {
+		gf_ac4_variable_bits(bs, 3); // tools_metadata_size << 7
+	}
+
+	if (substream->sus_ver == 0) {
+		// sus_ver will not be 0 here because bitstream_version is always > 1
+		// drc_frame(bs, b_iframe);
+		return GF_FALSE;
+	}
+
+	gf_ac4_dialog_enhancement(bs, substream, b_iframe);
+	if (gf_bs_read_int_log(bs, 1, "b_emdf_payloads_substream")) {
+		gf_ac4_emdf_payloads_substream(bs, substream);
+	}
+
+	return GF_TRUE;
+}
+
+
+static Bool gf_ac4_substream(GF_BitStream *bs, GF_AC4SubStream *substream, GF_AC4PresentationV1 *presentation)
+{
+	u32 audio_size;
+	u64 pos;
+
+	audio_size = gf_bs_read_int_log(bs, 15, "audio_size_value");
+	if(gf_bs_read_int_log(bs, 1, "b_more_bits")) {
+		audio_size += (gf_ac4_variable_bits(bs, 7) << 15);
+	}
+
+	pos = gf_bs_get_position(bs);
+
+	// skip the audio_data for now and parse the metadata after audio data
+	gf_bs_seek(bs, pos + audio_size);
+	gf_bs_align(bs);
+
+	gf_ac4_metadata(bs, substream, presentation);
+
+	gf_bs_align(bs);
+
+	return GF_TRUE;
+}
+
+static Bool gf_ac4_presentation_substream(GF_BitStream *bs, GF_AC4PresentationV1 *presentation)
+{
+	u32 name_len, i, n_targets, t, sus, add_data_bytes, add_data_bits;
+
+	if (presentation->b_alternative) {
+		if (gf_bs_read_int_log(bs, 1, "b_name_present")) {
+			if (gf_bs_read_int_log(bs, 1, "b_length")) {
+				name_len = gf_bs_read_int_log(bs, 5, "name_len");
+			} else {
+				name_len = 32;
+			}
+			for (i = 0; i < name_len && gf_bs_available(bs); i++) {
+				gf_bs_read_int_log(bs, 8, "presentation_name");
+			}
+		}
+		n_targets = gf_bs_read_int_log(bs, 2, "n_targets_minus1") + 1;
+		if (n_targets == 4) {
+			n_targets += gf_ac4_variable_bits(bs, 2);
+			if (n_targets > 256) n_targets = 256;
+		}
+		for (t = 0; t < n_targets; t++) {
+			gf_bs_read_int_log(bs, 3, "target_level");
+			gf_bs_read_int_log(bs, 4, "target_device_category[]");
+			if (gf_bs_read_int_log(bs, 1, "b_tdc_extension") == 1) {
+				gf_bs_read_int_log(bs, 4, "reserved_bits");
+			}
+			if (gf_bs_read_int_log(bs, 1, "b_ducking_depth_present")) {
+				gf_bs_read_int_log(bs, 6, "max_ducking_depth");
+			}
+			if (gf_bs_read_int_log(bs, 1, "b_loud_corr_target")) {
+				gf_bs_read_int_log(bs, 5, "loud_corr_target");
+			}
+			for (sus = 0; sus < presentation->n_substreams_in_presentation; sus++) {
+				if (gf_bs_read_int_log(bs, 1, "b_active")) {
+					if (gf_bs_read_int_log(bs, 1, "alt_data_set_index") == 1) {
+						gf_ac4_variable_bits(bs, 2);
+					}
+				}
+			}
+			if (gf_bs_is_overflow(bs)) return GF_FALSE;
+		}
+	}
+
+	presentation->b_additional_data = gf_bs_read_int_log(bs, 1, "b_additional_data");
+	if (presentation->b_additional_data) {
+		add_data_bytes = gf_bs_read_int_log(bs, 4, "add_data_bytes_minus1") + 1;
+		if (add_data_bytes == 16) {
+			add_data_bytes += gf_ac4_variable_bits(bs, 2);
+		}
+		gf_bs_align(bs);
+		add_data_bits = add_data_bytes * 8;
+		presentation->immersive_audio_indicator = gf_bs_read_int_log(bs, 1, "immersive_audio_indicator");
+		add_data_bits = add_data_bits - 1;
+
+		// skip the rest of additional data for now
+	}
+	// skip the rest of presentation substream data for now
+
 	return GF_TRUE;
 }
 
 static Bool gf_ac4_raw_frame(GF_BitStream *bs, GF_AC4Config* hdr, Bool full_parse)
 {
 	u8 bitstream_version, fs_index, b_program_id, b_program_uuid_present = 0, b_iframe_global = 0;
-	u32 n_presentations, payload_base, frame_rate_index, i, short_program_id = 0, j, *idx;
+	u32 n_presentations, payload_base, frame_rate_index, i, short_program_id = 0, j, *idx, s;
 	u32 max_group_index = 0, frame_rate_factor = 0, b_obj_or_ajoc = 0;
 	u32 channel_count = 0, speaker_group_index_mask = 0, local_channel_count = 0;
+	u32 n_substreams = 0;
 	u8 program_uuid[16];
 	Bool default_presentation_flag;
 	s32 wait_frames, pres_ch_mode_core, pres_ch_mode;
 	GF_AC4PresentationV1 *pinfo;
 	GF_AC4SubStreamGroupV1 *group;
-	GF_List *temp_groups, *hdr_p_list;
+	GF_List *parsed_substream_groups, *hdr_p_list;
 	GF_AC4StreamInfo* stream = &(hdr->stream);
-	u64 toc_pos;
+	u64 toc_pos, pos;
+	GF_List *substream_index_table;
+	GF_AC4SubStreamInfo *info;
+	GF_AC4SubStream *substream;
 	GF_Err e = GF_OK;
 
 	// ac4_toc
@@ -16010,7 +18002,9 @@ static Bool gf_ac4_raw_frame(GF_BitStream *bs, GF_AC4Config* hdr, Bool full_pars
 			}
 		*/
 		return GF_TRUE;
-	} else {
+	}
+	else {
+		// else bitstream_version > 1, parse the presentation information according to ETSI TS 103 190-2 V1.2.1 (2018-02)
 		b_program_id = gf_bs_read_int_log(bs, 1, "b_program_id");
 		if (b_program_id == 1) {
 			short_program_id = gf_bs_read_int_log(bs, 16, "short_program_id");
@@ -16058,6 +18052,9 @@ static Bool gf_ac4_raw_frame(GF_BitStream *bs, GF_AC4Config* hdr, Bool full_pars
 
 		for (i = 0; i < n_presentations; i++) {
 			GF_SAFEALLOC(pinfo, GF_AC4PresentationV1);
+			if (!pinfo) {
+				return GF_FALSE;
+			}
 			gf_ac4_presentation_v1_info(bs,
 										pinfo,
 										bitstream_version,
@@ -16072,7 +18069,7 @@ static Bool gf_ac4_raw_frame(GF_BitStream *bs, GF_AC4Config* hdr, Bool full_pars
 		}
 
 		// calloc the space for GF_LIST<GF_AC4SubStreamGroupV1>
-		temp_groups = gf_list_new();
+		parsed_substream_groups = gf_list_new();
 
 		for (i = 0; (i < max_group_index + 1) && (n_presentations > 0); i++) {
 			pinfo = gf_ac4_get_presentation_by_substreamgroup(&hdr->stream, i);
@@ -16085,6 +18082,9 @@ static Bool gf_ac4_raw_frame(GF_BitStream *bs, GF_AC4Config* hdr, Bool full_pars
 			default_presentation_flag = gf_ac4_is_substream_group_part_of_default_presentation(hdr_p_list, i);
 
 			GF_SAFEALLOC(group, GF_AC4SubStreamGroupV1);
+			if (!group) {
+				return GF_FALSE;
+			}
 			gf_ac4_substream_group_info(bs,
 										group,
 										bitstream_version,
@@ -16095,14 +18095,10 @@ static Bool gf_ac4_raw_frame(GF_BitStream *bs, GF_AC4Config* hdr, Bool full_pars
 										&local_channel_count,
 										&speaker_group_index_mask,
 										&b_obj_or_ajoc);
-			gf_list_add(temp_groups, group);
+			gf_list_add(parsed_substream_groups, group);
 
 			if (channel_count < local_channel_count) {
 				channel_count = local_channel_count;
-			}
-			if (gf_bs_is_overflow(bs)) {
-				e = GF_NON_COMPLIANT_BITSTREAM;
-				break;
 			}
 		}
 
@@ -16119,33 +18115,26 @@ static Bool gf_ac4_raw_frame(GF_BitStream *bs, GF_AC4Config* hdr, Bool full_pars
 			for (j = 0; j < p->n_substream_groups; j++) {
 				idx = gf_list_get(p->substream_group_indexs, j);
 				if (!idx) continue;
-				group = (GF_AC4SubStreamGroupV1*)gf_list_get(temp_groups, *idx);
+				group = (GF_AC4SubStreamGroupV1*)gf_list_get(parsed_substream_groups, *idx);
 				if (group) {
 					gf_list_add(p->substream_groups, group);
-					p->dolby_atmos_indicator |= group->dolby_atmos_indicator;
+					p->n_substreams_in_presentation += gf_list_count(group->substreams);
 				} else {
-					GF_LOG(GF_LOG_DEBUG, GF_LOG_CODING, ("[AC4] Cannot find substream group %d for presentation %d\n", *idx, i));
+					// [AC4] Cannot find substream group for presentation
 					e = GF_NOT_SUPPORTED;
 					break;
 				}
 			}
 
-			// ETSI TS 103 190-2 V1.2.1 (2018-02) E.10
+			// ETSI TS 103 190-2 V1.3.1 (2025-07) (2018-02) E.10.2
 			// other elements in GF_AC4PresentationV1 for Sample Description Box
-			pres_ch_mode = gf_ac4_presentation_ch_mode(p);
-			p->b_presentation_channel_coded = (pres_ch_mode == -1) ? 0: 1;
+			pres_ch_mode = gf_ac4_assign_presentation_channel(p);
 			if (p->b_presentation_channel_coded == 1) {
 				p->dsi_presentation_ch_mode = pres_ch_mode;
 				if (pres_ch_mode >= 11 && pres_ch_mode <= 14){
 					p->pres_b_4_back_channels_present = gf_ac4_pres_b_4_back_channels_present(p);
 					p->pres_top_channel_pairs = gf_ac4_pres_top_channel_pairs(p);
 				}
-				p->presentation_channel_mask_v1 = gf_ac4_presentation_channel_mask_v1(p);
-			}
-
-			// channel based immersive
-			if (p->pres_top_channel_pairs) {
-				p->dolby_atmos_indicator = 1;
 			}
 
 			pres_ch_mode_core = gf_ac4_get_b_presentation_core_differs(p, pres_ch_mode);
@@ -16153,7 +18142,7 @@ static Bool gf_ac4_raw_frame(GF_BitStream *bs, GF_AC4Config* hdr, Bool full_pars
 			if (p->b_presentation_core_differs == 1) {
 				p->b_presentation_core_channel_coded = (pres_ch_mode_core == -1) ? 0: 1;
 				if (p->b_presentation_core_channel_coded == 1) {
-					// ETSI TS 103 190-2 V1.2.1 (2018-02) E.10.17 Table E.7
+					// ETSI TS 103 190-2 V1.3.1 (2025-07) Table E.14
 					p->dsi_presentation_channel_mode_core = pres_ch_mode_core - 3;
 				}
 			}
@@ -16166,33 +18155,6 @@ static Bool gf_ac4_raw_frame(GF_BitStream *bs, GF_AC4Config* hdr, Bool full_pars
 			gf_list_del(p->substream_group_indexs);
 		}
 
-		// remove from temp groups that have been added elsewhere to avoid double frees
-		for (i = 0; i < n_presentations; i++) {
-			GF_AC4PresentationV1 *p = (GF_AC4PresentationV1*)gf_list_get(hdr_p_list, i);
-			if (p == NULL) {
-				break;
-			}
-			for (j=0; j < gf_list_count(p->substream_groups); j++) {
-				group = (GF_AC4SubStreamGroupV1*)gf_list_get(p->substream_groups, j);
-				if (group) {
-					gf_list_del_item(temp_groups, group);
-				}
-			}
-		}
-
-		// free auxiliary information temp_groups that have not been copied elsewhere
-		while ((group = (GF_AC4SubStreamGroupV1*)gf_list_pop_back(temp_groups))) {
-			if (group->substreams) {
-				for (int s = 0; s < gf_list_count(group->substreams); s++) {
-					GF_AC4SubStream* subs = gf_list_get(group->substreams, s);
-					gf_free(subs);
-				}
-				gf_list_del(group->substreams);
-			}
-			gf_free(group);
-		}
-		gf_list_del(temp_groups);
-
 		// If the substreams are channel-based, calculate channel_count with speaker_group_index_mask of the first/default presentation. If the substreams are non-channel-based, set channel_count to max(channel_count)
 		if (b_obj_or_ajoc == 0) {
 			hdr->channel_count = gf_ac4_get_channel_count_from_speaker_group_index_mask(speaker_group_index_mask);
@@ -16200,15 +18162,202 @@ static Bool gf_ac4_raw_frame(GF_BitStream *bs, GF_AC4Config* hdr, Bool full_pars
 		else {
 			hdr->channel_count = channel_count;
 		}
+
+		substream_index_table = gf_list_new();
+		n_substreams = gf_ac4_substream_index_table(bs, substream_index_table, hdr_p_list, parsed_substream_groups);
+		gf_bs_align(bs);
+
+		// end of ac4_toc
+		hdr->toc_size = gf_bs_get_position(bs) - toc_pos;
+
+		if (n_substreams == 0 || n_substreams != gf_list_count(substream_index_table)) {
+			GF_LOG(GF_LOG_ERROR, GF_LOG_CODING, ("Number of substreams in substream index table does not match the number of substreams parsed from substream group info"));
+			e = GF_NOT_SUPPORTED;
+			n_substreams = 0; // skip the rest of parsing if the number of substreams is not correct
+		}
+
+		// fill area and byte align
+		gf_bs_seek(bs, gf_bs_get_position(bs) + payload_base);
+		gf_bs_align(bs);
+
+		// ETSI TS 103 190-2 V1.3.1 (2025-07) Table 50: ac4_substream_data mapping
+		for (i = 0; i < n_substreams; i++) {
+			pos = gf_bs_get_position(bs);
+			info = (GF_AC4SubStreamInfo*)gf_list_get(substream_index_table, i);
+			if (info && info->substream && info->presentation) {
+				GF_LOG(GF_LOG_DEBUG, GF_LOG_CODING, ("Parsing ac4_substream index %d, type: %d", i, info->substream->type));
+				switch (info->substream->type) {
+					case GF_AC4_SUBSTREAM_INFO:
+					case GF_AC4_SUBSTREAM_INFO_CHAN:
+					case GF_AC4_SUBSTREAM_INFO_OBJ:
+					case GF_AC4_SUBSTREAM_INFO_AJOC:
+						if (info->substream && !gf_ac4_substream(bs, info->substream, info->presentation)) {
+							e = GF_NOT_SUPPORTED;
+						}
+						break;
+					case GF_AC4_EMDF_PAYLOADS_SUBSTREAM_INFO:
+						if (info->substream && !gf_ac4_emdf_payloads_substream(bs, info->substream)) {
+							e = GF_NOT_SUPPORTED;
+						}
+						break;
+					case GF_AC4_PRESENTATION_SUBSTREAM_INFO:
+						if (info->presentation && !gf_ac4_presentation_substream(bs, info->presentation)) {
+							e = GF_NOT_SUPPORTED;
+						}
+						break;
+					case GF_AC4_HSF_EXT_SUBSTREAM_INFO:
+					case GF_AC4_OAMD_SUBSTREAM_INFO:
+						// no need to parse the content of these substreams for now as they are not used for presentation construction
+						break;
+					default:
+						// [AC4] Unsupported substream type
+						e = GF_NOT_SUPPORTED;
+						break;
+				}
+			}
+			if (info) {
+				gf_bs_seek(bs, pos + info->size);
+				gf_bs_align(bs);
+			} else {
+				e = GF_NOT_SUPPORTED;
+				break;
+			}
+		}
+
+		// Dolby AC-4 Streams Within the ISO Base Media File Format Guidelines for multiplexers v1.0
+		// 1. assign de_indicator and immersive_audio_indicator for presentation based on the information from substreams
+		// 2. free the substream info in group
+		GF_List *free_substream = gf_list_new();
+
+		for (i = 0; i < n_presentations; i++) {
+			GF_AC4PresentationV1 *p = (GF_AC4PresentationV1*)gf_list_get(hdr_p_list, i);
+			if (p) {
+				if (p->substreams) {
+					for (s = 0; s < gf_list_count(p->substreams); s++) {
+						substream = gf_list_get(p->substreams, s);
+						if (substream) {
+							// section 3.1.1.3
+							p->de_indicator |= substream->dei_prevent_de_processing;
+							p->de_indicator |= substream->b_de_data_present;
+							p->de_indicator |= substream->b_dialog_max_gain;
+						}
+					}
+				}
+
+				// for IMS content, immersive_audio_indicator should be derived from the channel_mode.
+				if (p->presentation_version == 2) {
+					p->immersive_audio_indicator = 0;
+				}
+
+				for (j = 0; j < gf_list_count(p->substream_groups); j++) {
+					group = (GF_AC4SubStreamGroupV1*)gf_list_get(p->substream_groups, j);
+					if (!group) continue;
+
+					if (p->presentation_version == 2) {
+						p->immersive_audio_indicator |= group->immersive_audio_indicator_ims;
+					}
+					// for others, immersive_audio_indicator should be derived from ES
+					// but if there is no immersive_audio_indicator in presentation substream, it should be derived from substream group information
+					else if (!p->b_additional_data) {
+						p->immersive_audio_indicator |= group->immersive_audio_indicator;
+
+						// channel based immersive
+						if (p->pres_top_channel_pairs) {
+							p->immersive_audio_indicator = 1;
+						}
+					}
+
+					if (group->substreams) {
+						for (s = 0; s < gf_list_count(group->substreams); s++) {
+							substream = gf_list_get(group->substreams, s);
+							if (substream) {
+								// section 3.1.1.3
+								p->de_indicator |= substream->dei_prevent_de_processing;
+								p->de_indicator |= substream->b_de_data_present;
+								p->de_indicator |= substream->b_dialog_max_gain;
+							}
+						}
+					}
+				}
+
+				for (j = 0; j < gf_list_count(p->substream_groups); j++) {
+					group = (GF_AC4SubStreamGroupV1*)gf_list_get(p->substream_groups, j);
+					if (group && group->substreams) {
+						GF_List *tmp_substreams = gf_list_new();
+						if (!tmp_substreams) {
+							e = GF_OUT_OF_MEM;
+							break;
+						}
+						while ((substream = (GF_AC4SubStream*)gf_list_pop_back(group->substreams))) {
+							switch(substream->type) {
+								case GF_AC4_SUBSTREAM_INFO:
+								case GF_AC4_SUBSTREAM_INFO_CHAN:
+								case GF_AC4_SUBSTREAM_INFO_OBJ:
+								case GF_AC4_SUBSTREAM_INFO_AJOC:
+									/* pop_back + insert first keeps the original ordering */
+									gf_list_insert(tmp_substreams, substream, 0);
+									break;
+								default:
+									gf_list_add(free_substream, substream);
+									break;
+							}
+						}
+						gf_list_del(group->substreams);
+						group->substreams = tmp_substreams;
+					}
+				}
+				if (e) break;
+			}
+			if (e) break;
+		}
+
+		// free all auxiliary memory
+		// 1. parsed_substream_groups
+		// 2. substream_index_table
+		// 3. free_substream
+
+		// remove from temp groups that have been added elsewhere to avoid double frees
+		for (i = 0; i < n_presentations; i++) {
+			GF_AC4PresentationV1 *p = (GF_AC4PresentationV1*)gf_list_get(hdr_p_list, i);
+			if (p) {
+				for (j=0; j < gf_list_count(p->substream_groups); j++) {
+					group = (GF_AC4SubStreamGroupV1*)gf_list_get(p->substream_groups, j);
+					if (group) {
+						gf_list_del_item(parsed_substream_groups, group);
+					}
+				}
+			}
+		}
+
+		// free auxiliary information parsed_substream_groups that have not been copied elsewhere
+		while ((group = (GF_AC4SubStreamGroupV1*)gf_list_pop_back(parsed_substream_groups))) {
+			if (group->substreams) {
+				for (int s = 0; s < gf_list_count(group->substreams); s++) {
+					substream = gf_list_get(group->substreams, s);
+					gf_free(substream);
+				}
+				gf_list_del(group->substreams);
+			}
+			gf_free(group);
+		}
+		gf_list_del(parsed_substream_groups);
+
+		// clean the data in substream_index_table and sorted_substream_index_table
+		while ((info = (GF_AC4SubStreamInfo*)gf_list_pop_back(substream_index_table))) {
+			gf_free(info);
+		}
+		gf_list_del(substream_index_table);
+
+		// clean the data in free_substream
+		while ((substream = (GF_AC4SubStream*)gf_list_pop_back(free_substream))) {
+			gf_free(substream);
+		}
+		gf_list_del(free_substream);
 	}
-
-	gf_ac4_substream_index_table(bs, hdr);
-	gf_bs_align(bs);
-
-	hdr->toc_size = gf_bs_get_position(bs) - toc_pos;
 
 	return e == GF_OK ? GF_TRUE : GF_FALSE;
 }
+
 
 static Bool AC4_FindSyncCodeBS(GF_BitStream *bs)
 {
@@ -16246,6 +18395,7 @@ static u32 AC4_FindSyncCode(u8 *buf, u32 buflen)
 	return buflen;
 }
 
+GF_EXPORT
 Bool gf_ac4_parser(u8 *buf, u32 buflen, u32 *pos, GF_AC4Config *hdr, Bool full_parse, Bool start_from_toc)
 {
 	GF_BitStream *bs;
@@ -16255,14 +18405,18 @@ Bool gf_ac4_parser(u8 *buf, u32 buflen, u32 *pos, GF_AC4Config *hdr, Bool full_p
 	(*pos) = AC4_FindSyncCode(buf, buflen);
 	if (*pos >= buflen) return GF_FALSE;
 
-	bs = gf_bs_new((const char*)(buf + *pos), buflen, GF_BITSTREAM_READ);
+	/* the bitstream starts at the sync code (buf + *pos), so its size is the
+	   remaining bytes from there; passing the full buflen would let reads run
+	   up to *pos bytes past the caller's buffer. The guard above ensures
+	   *pos < buflen, so buflen - *pos does not underflow. */
+	bs = gf_bs_new((const char*)(buf + *pos), buflen - *pos, GF_BITSTREAM_READ);
 	ret = gf_ac4_parser_bs(bs, hdr, full_parse, start_from_toc);
 	gf_bs_del(bs);
 
 	return ret;
 }
 
-Bool gf_ac4_frame_size(GF_BitStream *bs, GF_AC4Config *hdr)
+static Bool gf_ac4_frame_size(GF_BitStream *bs, GF_AC4Config *hdr)
 {
 	hdr->frame_size = gf_bs_read_int_log(bs, 16, "frame_size");
 	hdr->header_size += 2;
