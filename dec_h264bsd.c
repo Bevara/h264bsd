@@ -47,6 +47,8 @@ typedef struct
 	u8 *annexb;
 	u32 annexb_alloc;
 	Bool hdrs_done;
+	/* reading the parameter sets of the avcC, not pictures */
+	Bool in_config;
 } GF_H264bsdDecCtx;
 
 static const u8 h264bsd_start_code[4] = {0, 0, 0, 1};
@@ -164,6 +166,11 @@ static GF_Err h264bsd_feed(GF_H264bsdDecCtx *ctx, const u8 *data, u32 size, GF_F
 			GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC,
 			       ("[h264bsd] unsupported parameter set - h264bsd only decodes the Constrained Baseline Profile\n"));
 			return GF_NOT_SUPPORTED;
+		case H264BSD_ERROR:
+			/* a parameter set that it does not read: another decoder may */
+			if (ctx->in_config)
+				return GF_NOT_SUPPORTED;
+			break;
 		default:
 			break;
 		}
@@ -286,7 +293,10 @@ static GF_Err h264bsd_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool i
 	p = gf_filter_pid_get_property(pid, GF_PROP_PID_DECODER_CONFIG);
 	if (p && p->value.data.ptr && p->value.data.size)
 	{
-		GF_Err e = h264bsd_send_dsi(ctx, p->value.data.ptr, p->value.data.size);
+		GF_Err e;
+		ctx->in_config = GF_TRUE;
+		e = h264bsd_send_dsi(ctx, p->value.data.ptr, p->value.data.size);
+		ctx->in_config = GF_FALSE;
 		if (e)
 			return e;
 	}

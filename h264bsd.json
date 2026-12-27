@@ -1,6 +1,6 @@
 {
     "name": "h264bsd",
-    "version": "1.0.2",
+    "version": "1.0.13",
     "description": "H264 decoder",
     "filters": [
         "h264bsd",
