@@ -1,10 +1,9 @@
 {
     "name": "h264bsd",
-    "version": "1.0.13",
+    "version": "1.0.14",
     "description": "H264 decoder",
     "filters": [
-        "h264bsd",
-        "rfnalu"
+        "h264bsd"
     ],
     "help": "This filter decodes H264 CBP streams through h264 bsd library.",
     "support": [
@@ -12,8 +11,7 @@
     ],
     "sources": "https://codeload.github.com/Bevara/h264bsd/zip/refs/heads/main",
     "filter_source": {
-        "h264bsd": "dec_h264bsd.c",
-        "rfnalu": "reframe_nalu.c"
+        "h264bsd": "dec_h264bsd.c"
     },
     "Format": [
         "AVC"

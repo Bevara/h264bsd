@@ -413,7 +413,7 @@ GF_FilterRegister h264bsdRegister = {
 	GF_FS_SET_DESCRIPTION("H.264 Constrained Baseline decoder")
 		GF_FS_SET_HELP("This filter decodes ITU-T H.264 | MPEG-4 AVC of the Constrained Baseline Profile through the h264bsd library. It takes a framed AVC pid, as produced by rfnalu from a raw .264 or by mp4dmx from an MP4 track. B pictures, CABAC and the 8x8 transform are outside that profile and are refused rather than mis-decoded.")
 			.private_size = sizeof(GF_H264bsdDecCtx),
-	.priority = 1,
+	.priority = 2, /* after edge264 and openh264, which read more than the baseline */
 	SETCAPS(h264bsdCaps),
 	.initialize = h264bsd_initialize,
 	.finalize = h264bsd_finalize,
